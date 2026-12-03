@@ -2,8 +2,8 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { lstat, mkdir, mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -11,7 +11,7 @@ const { version } = JSON.parse(readFileSync(new URL('./package.json', import.met
 // Installer releases can change without a new Mac build.
 export const appVersion = '0.2.7';
 const asset = `https://github.com/dhlotter/ai-usage/releases/download/v${appVersion}/AI.Usage_${appVersion}_universal.dmg`;
-const sha256 = '6547a52dad8f3ab257648f9fb6844f6965e1d5641086ec2e741ac4a8bba5a111';
+const sha256 = 'cc53329d2af0a62f5afa53a9980b28ce88431f1f0a6924fcf928e8a239fafae6';
 const app = 'AI Usage.app';
 const bundleId = 'com.dhlotter.ai-usage';
 const run = promisify(execFile);
@@ -71,9 +71,21 @@ async function requireClosedApp() {
   throw new Error('Quit AI Usage from the menu bar, then run this command again to update.');
 }
 
-async function moveIntoPlace(source, destination) {
-  await run('/bin/mv', ['-n', source, dirname(destination)]);
-  if (await pathInfo(source)) throw new Error(`The item at ${destination} already exists. It was not overwritten.`);
+const renameOnMac = `
+  ObjC.bindFunction('renamex_np', ['int', ['char *', 'char *', 'unsigned int']]);
+  function run(args) {
+    if ($.renamex_np(args[0], args[1], Number(args[2])) !== 0) throw Error('Atomic rename failed');
+  }
+`;
+
+async function moveIntoPlace(source, destination, replace = false) {
+  // RENAME_SWAP exchanges both bundles in one operation. RENAME_EXCL refuses an existing destination.
+  const flag = replace ? '2' : '4';
+  try {
+    await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', renameOnMac, '--', source, destination, flag]);
+  } catch (error) {
+    throw new Error(`Could not place the app at ${destination}. Check permissions and use a folder on a local APFS volume.`, { cause: error });
+  }
 }
 
 function isSameBundle(current, previous) {
@@ -81,51 +93,11 @@ function isSameBundle(current, previous) {
     current.info.dev === previous.info.dev && current.info.ino === previous.info.ino;
 }
 
-async function recoverPreviousApp(directory, destination) {
-  const entries = await readdir(directory, { withFileTypes: true }).catch(error => {
-    if (error.code !== 'ENOENT') throw error;
-    return [];
-  });
-  const backups = [];
-  for (const entry of entries) {
-    const match = /^\.ai-usage-(\d+)-[a-zA-Z0-9]{6}$/.exec(entry.name);
-    if (!entry.isDirectory() || !match) continue;
-    const staging = join(directory, entry.name);
-    const info = await pathInfo(staging);
-    if (!info?.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0) continue;
-    const previous = join(staging, 'previous');
-    if (!(await pathInfo(previous))?.isDirectory()) continue;
-    try {
-      process.kill(Number(match[1]), 0);
-      throw new Error('Another installation may be running. Try again once it finishes.');
-    } catch (error) {
-      if (error.code !== 'ESRCH') throw error;
-    }
-    const backup = join(previous, app);
-    if (await readBundle(backup)) backups.push(backup);
+export async function replaceApp(staged, destination, installed) {
+  if (!isSameBundle(await readBundle(destination), installed)) {
+    throw new Error('The installed app changed during the download. Run this command again.');
   }
-  if (backups.length > 1) throw new Error(`Multiple interrupted updates in ${directory}. No app was changed.`);
-  if (backups.length === 1) {
-    await moveIntoPlace(backups[0], destination);
-    console.log(`Restored AI Usage from an interrupted update at ${destination}.`);
-  }
-}
-
-export async function replaceApp(staged, destination, backup, installed) {
-  await rename(destination, backup);
-  try {
-    if (!isSameBundle(await readBundle(backup), installed)) {
-      throw new Error('The installed app changed during the update. Run this command again.');
-    }
-    await moveIntoPlace(staged, destination);
-  } catch (error) {
-    try {
-      await moveIntoPlace(backup, destination);
-    } catch {
-      throw new Error(`Update failed and the old app could not be restored. Its backup is at ${backup}.`, { cause: error });
-    }
-    throw new Error(`Update failed. The old app was restored. ${error.message}`, { cause: error });
-  }
+  await moveIntoPlace(staged, destination, true);
 }
 
 async function main(args) {
@@ -147,7 +119,6 @@ async function main(args) {
   if (values['app-dir'] === '') throw new Error('--app-dir must not be empty.');
   const directory = resolve(values['app-dir'] ?? '/Applications');
   const destination = join(directory, app);
-  if (!(await pathInfo(destination))) await recoverPreviousApp(directory, destination);
   const installed = await readBundle(destination);
   if (installed) {
     const available = appVersion.split('.').map(BigInt);
@@ -166,7 +137,7 @@ async function main(args) {
   let temp;
   try {
     await mkdir(directory, { recursive: true });
-    temp = await mkdtemp(join(directory, `.ai-usage-${process.pid}-`));
+    temp = await mkdtemp(join(directory, '.ai-usage-'));
   } catch (error) {
     if (error.code === 'EACCES' || error.code === 'EPERM') {
       throw new Error('Cannot write to the chosen folder. Try --app-dir "$HOME/Applications" without sudo.');
@@ -177,16 +148,12 @@ async function main(args) {
   const mount = join(temp, 'mount');
   const dmg = join(temp, 'release.dmg');
   const staged = join(temp, app);
-  const backup = join(temp, 'previous', app);
-  let mounted = false;
-  let installedSuccessfully = false;
   try {
     console.log(`Downloading AI Usage ${appVersion} from GitHub...`);
     await writeFile(dmg, await downloadVerified(), { flag: 'wx', mode: 0o600 });
     console.log('SHA-256 verified.');
     await mkdir(mount);
     await run('/usr/bin/hdiutil', ['attach', '-readonly', '-nobrowse', '-quiet', '-mountpoint', mount, dmg]);
-    mounted = true;
     await run('/usr/bin/ditto', [join(mount, app), staged]);
     await run('/usr/bin/codesign', ['--verify', '--deep', '--strict', '-R', `=identifier "${bundleId}"`, staged]);
     if ((await readBundle(staged))?.version !== appVersion) throw new Error('The verified app has an unexpected version.');
@@ -194,31 +161,28 @@ async function main(args) {
     // npm downloads are not tagged as browser downloads. Keep first-launch assessment with macOS.
     await run('/usr/bin/xattr', ['-w', 'com.apple.quarantine', `0081;${Math.floor(Date.now() / 1000).toString(16)};AI Usage Installer;`, staged]);
     await run('/usr/bin/hdiutil', ['detach', '-quiet', mount]);
-    mounted = false;
 
     if (installed) {
-      await mkdir(dirname(backup));
-      if (!isSameBundle(await readBundle(destination), installed)) {
-        throw new Error('The installed app changed during the download. Run this command again.');
-      }
       await requireClosedApp();
-      await replaceApp(staged, destination, backup, installed);
+      await replaceApp(staged, destination, installed);
     } else {
       await moveIntoPlace(staged, destination);
     }
-    installedSuccessfully = true;
     console.log(`${installed ? `Updated AI Usage from ${installed.version} to ${appVersion} at` : 'Installed'} ${destination}. Open it from Finder.`);
     console.log('This release is not notarized. macOS may ask you to review it in Privacy & Security.');
   } finally {
-    if (mounted) {
-      try {
-        await run('/usr/bin/hdiutil', ['detach', '-quiet', mount]);
-        mounted = false;
-      } catch {
-        console.error(`Could not eject ${mount}. The temporary files were left in place.`);
+    // Only remove staging once the mount is gone, even if attach itself failed.
+    if (await pathInfo(mount)) {
+      try { await rmdir(mount); }
+      catch {
+        try { await run('/usr/bin/hdiutil', ['detach', '-quiet', mount]); }
+        catch {
+          console.error(`Could not eject ${mount}. The temporary files were left in place.`);
+          temp = null;
+        }
       }
     }
-    if (!mounted && (installedSuccessfully || !(await pathInfo(backup)))) await rm(temp, { recursive: true, force: true });
+    if (temp) await rm(temp, { recursive: true, force: true });
   }
 }
 

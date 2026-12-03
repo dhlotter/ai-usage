@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -73,20 +73,6 @@ test('install leaves a newer version alone without downloading', requiresMac, as
   assert.equal(await readFile(plist, 'utf8'), original);
 });
 
-test('a later invocation restores an interrupted update before checking the version', requiresMac, async t => {
-  const { dir, plist, original } = await appFixture(t, appVersion);
-  // spawnSync has already reaped this process when it returns.
-  const { pid } = spawnSync('/usr/bin/true');
-  const previous = join(await mkdtemp(join(dir, `.ai-usage-${pid}-`)), 'previous');
-  await mkdir(previous);
-  await rename(join(dir, 'AI Usage.app'), join(previous, 'AI Usage.app'));
-  const result = spawnSync(process.execPath, [cli, 'install', '--app-dir', dir], { encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Restored AI Usage.*interrupted update/);
-  assert.match(result.stdout, /already up to date/);
-  assert.equal(await readFile(plist, 'utf8'), original);
-});
-
 test('install leaves an unrecognised app alone', requiresMac, async t => {
   const { dir, plist, original } = await appFixture(t, '0.2.5', 'com.example.other-app');
   const result = spawnSync(process.execPath, [cli, 'install', '--app-dir', dir], { encoding: 'utf8' });
@@ -96,12 +82,25 @@ test('install leaves an unrecognised app alone', requiresMac, async t => {
   assert.equal(await readFile(plist, 'utf8'), original);
 });
 
-test('a failed replacement restores the previous app', requiresMac, async t => {
+test('a failed swap leaves the original bundle in place', requiresMac, async t => {
   const { dir, plist, original } = await appFixture(t, '0.2.5');
   const destination = join(dir, 'AI Usage.app');
   const installed = { info: await lstat(destination), version: '0.2.5' };
-  const backupDir = join(dir, 'backup');
-  await mkdir(backupDir);
-  await assert.rejects(replaceApp(join(dir, 'missing', 'AI Usage.app'), destination, join(backupDir, 'AI Usage.app'), installed), /old app was restored/);
+  await assert.rejects(replaceApp(join(dir, 'missing', 'AI Usage.app'), destination, installed), /Could not place/);
   assert.equal(await readFile(plist, 'utf8'), original);
+  assert.equal((await lstat(destination)).ino, installed.info.ino);
+});
+
+test('a successful replacement swaps bundles rather than creating a recovery backup', requiresMac, async t => {
+  const old = await appFixture(t, '0.2.6');
+  const next = await appFixture(t, appVersion);
+  const destination = join(old.dir, 'AI Usage.app');
+  const staged = join(next.dir, 'AI Usage.app');
+  const installed = { info: await lstat(destination), version: '0.2.6' };
+  const stagedInfo = await lstat(staged);
+  await replaceApp(staged, destination, installed);
+  assert.equal(await readFile(old.plist, 'utf8'), next.original);
+  assert.equal(await readFile(next.plist, 'utf8'), old.original);
+  assert.equal((await lstat(destination)).ino, stagedInfo.ino);
+  assert.equal((await lstat(staged)).ino, installed.info.ino);
 });

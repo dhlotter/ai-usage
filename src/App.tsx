@@ -19,6 +19,8 @@ export default function App() {
   const liveLandedRef = useRef(false);
   const requestId = useRef(0);
   const manualRefresh = useRef(false);
+  const pendingSelection = useRef<string[] | null>(null);
+  const enabledKey = Object.keys(settings.enabled).filter(id => settings.enabled[id]).sort().join(',');
 
   useSettingsSync(setSettings);
   useEffect(() => { getVersion().then(setVersion).catch(() => {}); }, []);
@@ -48,18 +50,26 @@ export default function App() {
     return () => { ro?.disconnect(); cancelAnimationFrame(raf); };
   }, []);
 
-  const refresh = useCallback(async (force = false) => {
+  const refresh = useCallback(async (force = false, only?: string[]) => {
     const id = ++requestId.current;
-    const enabled = Object.entries(settings.enabled).filter(([, v]) => v).map(([k]) => k);
+    const enabled = only ?? enabledKey.split(',').filter(Boolean);
     try {
       const cmd = force ? 'force_refresh_providers' : 'get_providers';
       const response = await invoke<ProvidersResponse>(cmd, { enabled });
-      if (id !== requestId.current) return;
-      setData(response);
+      if (id !== requestId.current) return false;
+      if (only) {
+        setData(previous => ({
+          providers: [...(previous?.providers ?? []).filter(p => !only.includes(p.id)), ...response.providers],
+          updated_at_unix: Math.max(previous?.updated_at_unix ?? 0, response.updated_at_unix ?? 0) || null,
+        }));
+      } else {
+        setData(response);
+      }
       liveLandedRef.current = true;
+      return true;
     }
-    catch (e) { console.error(e); }
-  }, [settings.enabled]);
+    catch (e) { console.error(e); return false; }
+  }, [enabledKey]);
 
   // Manual click means "ignore any backoff and check right now" (e.g. right
   // after opening Antigravity while an earlier miss is still in its backoff
@@ -69,10 +79,19 @@ export default function App() {
     if (manualRefresh.current) return;
     manualRefresh.current = true;
     setRefreshing(true);
-    try { await refresh(true); }
+    let succeeded = false;
+    try { succeeded = await refresh(true); }
     finally {
       manualRefresh.current = false;
       setRefreshing(false);
+      const selection = pendingSelection.current;
+      pendingSelection.current = null;
+      if (selection) {
+        // Keep freshly forced readings. Only fetch providers that the forced request missed.
+        const forced = new Set(enabledKey.split(','));
+        const missing = succeeded ? selection.filter(id => !forced.has(id)) : selection;
+        if (missing.length) void refresh(false, missing);
+      }
     }
   };
 
@@ -86,7 +105,7 @@ export default function App() {
   useEffect(() => {
     if (liveLandedRef.current) return;
     let cancelled = false;
-    const enabled = Object.entries(settings.enabled).filter(([, v]) => v).map(([k]) => k);
+    const enabled = enabledKey.split(',').filter(Boolean);
 
     const pull = async () => {
       if (cancelled || liveLandedRef.current) return;
@@ -102,11 +121,12 @@ export default function App() {
       pull();
     }, 250);
     return () => { cancelled = true; clearInterval(iv); };
-  }, [settings.enabled]);
+  }, [enabledKey]);
 
   useEffect(() => {
-    refresh();
-  }, [refresh]);
+    if (manualRefresh.current) pendingSelection.current = enabledKey.split(',').filter(Boolean);
+    else void refresh();
+  }, [enabledKey, refresh]);
 
   useEffect(() => {
     const iv = setInterval(() => {
