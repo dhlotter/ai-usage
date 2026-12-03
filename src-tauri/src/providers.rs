@@ -568,15 +568,24 @@ impl AgCliError {
     }
 }
 
-fn ag_cli_path(home: &Path) -> Option<PathBuf> {
-    [home.join(".local/bin/agy"), PathBuf::from("/opt/homebrew/bin/agy"), PathBuf::from("/usr/local/bin/agy")]
-        .into_iter()
-        .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+fn compatible_ag_cli(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    mut version: impl FnMut(&Path) -> Result<Vec<u8>, AgCliError>,
+) -> Result<PathBuf, AgCliError> {
+    let mut error = AgCliError::Missing;
+    for path in candidates.into_iter().filter(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)) {
+        match version(&path) {
+            Ok(output) if ag_version_supports_usage(&output) => return Ok(path),
+            Ok(_) if matches!(error, AgCliError::Missing) => error = AgCliError::Outdated,
+            Err(err) => error = err,
+            _ => {}
+        }
+    }
+    Err(error)
 }
 
 fn fetch_ag_cli() -> Result<Vec<UsageWindow>, AgCliError> {
     let home = dirs::home_dir().ok_or(AgCliError::Missing)?;
-    let path = ag_cli_path(&home).ok_or(AgCliError::Missing)?;
     let workspace = tempfile::tempdir().map_err(|_| AgCliError::Unavailable)?;
     // A passive quota check must not open the browser if Google sign-in is needed.
     for name in ["open", "xdg-open"] {
@@ -584,17 +593,19 @@ fn fetch_ag_cli() -> Result<Vec<UsageWindow>, AgCliError> {
     }
     let search = std::env::join_paths([workspace.path(), Path::new("/usr/bin"), Path::new("/bin"), Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")])
         .map_err(|_| AgCliError::Unavailable)?;
-    let command = |args: &[&str], timeout| {
-        let mut cmd = Command::new(&path);
+    let command = |path: &Path, args: &[&str], timeout| {
+        let mut cmd = Command::new(path);
         cmd.args(args).current_dir(workspace.path()).env_clear()
             .env("HOME", &home).env("PATH", &search).env("TERM", "dumb")
             .env("BROWSER", "/usr/bin/false").env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         bounded_ag_output(cmd, timeout).map_err(|_| AgCliError::Unavailable)
     };
     // Older builds might treat /usage as a model prompt instead of a command.
-    let version = command(&["--version"], Duration::from_secs(2))?;
-    if !ag_version_supports_usage(&version) { return Err(AgCliError::Outdated); }
-    let output = command(&["-p", "/usage", "--output-format", "json", "--sandbox", "--print-timeout", "8s"], Duration::from_secs(12))?;
+    let path = compatible_ag_cli(
+        [home.join(".local/bin/agy"), PathBuf::from("/opt/homebrew/bin/agy"), PathBuf::from("/usr/local/bin/agy")],
+        |path| command(path, &["--version"], Duration::from_secs(2)),
+    )?;
+    let output = command(&path, &["-p", "/usage", "--output-format", "json", "--sandbox", "--print-timeout", "8s"], Duration::from_secs(12))?;
     let windows = ag_cli_windows(&output);
     if windows.is_empty() { Err(AgCliError::Unavailable) } else { Ok(windows) }
 }
@@ -933,6 +944,21 @@ mod tests {
         assert!(ag_version_supports_usage(b"1.5.20\n"));
         assert!(!ag_version_supports_usage(b"1.1.10\n"));
         assert!(!ag_version_supports_usage(b"unrecognized output"));
+    }
+
+    #[test]
+    fn antigravity_cli_prefers_a_supported_installation_over_an_older_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("old-agy");
+        let current = temp.path().join("current-agy");
+        for path in [&old, &current] {
+            std::fs::write(path, b"").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let selected = compatible_ag_cli([old.clone(), current.clone()], |path| {
+            Ok(if path == old { b"1.1.10" } else { b"1.1.11" }.to_vec())
+        });
+        assert_eq!(selected.unwrap(), current);
     }
 
     #[test]

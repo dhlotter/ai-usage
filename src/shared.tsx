@@ -41,6 +41,8 @@ export interface Settings {
   refreshSecs: number;
   /** Which provider to show in the menu bar, or null for icon only. */
   trayProvider: string | null;
+  /** Remembers which provider owns the selected quota while the title is hidden. */
+  trayMetricProvider?: string;
   /** Mode followed by a colon and an optional exact quota window label. */
   trayMetric: string;
   /** Show what is left rather than what has been spent. */
@@ -58,6 +60,17 @@ export const DEFAULT_SETTINGS: Settings = {
 };
 
 export const ALERT_OPTIONS = [50, 75, 80, 90, 95];
+
+export function selectTrayProvider(settings: Settings, next: string | null): Partial<Settings> {
+  const previous = settings.trayProvider ?? settings.trayMetricProvider;
+  if (!next) return { trayProvider: null, trayMetricProvider: previous };
+  const mode = settings.trayMetric.split(':', 1)[0];
+  return {
+    trayProvider: next,
+    trayMetricProvider: next,
+    trayMetric: next === previous ? settings.trayMetric : `${mode}:`,
+  };
+}
 
 export const REFRESH_OPTIONS = [
   { value: 30, label: '30 seconds' },

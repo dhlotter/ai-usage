@@ -6,7 +6,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import {
   ALERT_OPTIONS, ApiKeyRow, AUTH_MESSAGES, PROVIDERS, PROVIDER_SETUP, PROVIDER_META,
   ProvidersResponse, REFRESH_OPTIONS, Select, Settings as SettingsShape, Toggle, TRAY_MODES,
-  loadSettings, saveSettings, useSettingsSync, worstWindow,
+  loadSettings, saveSettings, selectTrayProvider, useSettingsSync, worstWindow,
 } from './shared';
 // App.css owns the palette and the shared controls (toggle, select, key row);
 // Settings.css only adds this window's layout.
@@ -102,7 +102,7 @@ function General({ settings, update, data }: {
         <div className="row">
           <span className="row-label">Provider</span>
           <Select label="Menu bar provider" value={providerId ?? ''}
-            onChange={v => update(v && providerId ? { trayProvider: v, trayMetric: `${mode}:` } : { trayProvider: v || null })}>
+            onChange={v => update(selectTrayProvider(settings, v || null))}>
             <option value="">Icon only</option>
             {enabledProviders.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
           </Select>

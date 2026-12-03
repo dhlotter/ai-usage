@@ -2,7 +2,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,7 @@ const { version } = JSON.parse(readFileSync(new URL('./package.json', import.met
 // Installer releases can change without a new Mac build.
 export const appVersion = '0.2.7';
 const asset = `https://github.com/dhlotter/ai-usage/releases/download/v${appVersion}/AI.Usage_${appVersion}_universal.dmg`;
-const sha256 = '89650651659e9a2c716b6fe7c3eb5d155354f2469e7437a3432e7822d2dad253';
+const sha256 = '6547a52dad8f3ab257648f9fb6844f6965e1d5641086ec2e741ac4a8bba5a111';
 const app = 'AI Usage.app';
 const bundleId = 'com.dhlotter.ai-usage';
 const run = promisify(execFile);
@@ -81,6 +81,36 @@ function isSameBundle(current, previous) {
     current.info.dev === previous.info.dev && current.info.ino === previous.info.ino;
 }
 
+async function recoverPreviousApp(directory, destination) {
+  const entries = await readdir(directory, { withFileTypes: true }).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return [];
+  });
+  const backups = [];
+  for (const entry of entries) {
+    const match = /^\.ai-usage-(\d+)-[a-zA-Z0-9]{6}$/.exec(entry.name);
+    if (!entry.isDirectory() || !match) continue;
+    const staging = join(directory, entry.name);
+    const info = await pathInfo(staging);
+    if (!info?.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0) continue;
+    const previous = join(staging, 'previous');
+    if (!(await pathInfo(previous))?.isDirectory()) continue;
+    try {
+      process.kill(Number(match[1]), 0);
+      throw new Error('Another installation may be running. Try again once it finishes.');
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error;
+    }
+    const backup = join(previous, app);
+    if (await readBundle(backup)) backups.push(backup);
+  }
+  if (backups.length > 1) throw new Error(`Multiple interrupted updates in ${directory}. No app was changed.`);
+  if (backups.length === 1) {
+    await moveIntoPlace(backups[0], destination);
+    console.log(`Restored AI Usage from an interrupted update at ${destination}.`);
+  }
+}
+
 export async function replaceApp(staged, destination, backup, installed) {
   await rename(destination, backup);
   try {
@@ -117,6 +147,7 @@ async function main(args) {
   if (values['app-dir'] === '') throw new Error('--app-dir must not be empty.');
   const directory = resolve(values['app-dir'] ?? '/Applications');
   const destination = join(directory, app);
+  if (!(await pathInfo(destination))) await recoverPreviousApp(directory, destination);
   const installed = await readBundle(destination);
   if (installed) {
     const available = appVersion.split('.').map(BigInt);
@@ -135,7 +166,7 @@ async function main(args) {
   let temp;
   try {
     await mkdir(directory, { recursive: true });
-    temp = await mkdtemp(join(directory, '.ai-usage-'));
+    temp = await mkdtemp(join(directory, `.ai-usage-${process.pid}-`));
   } catch (error) {
     if (error.code === 'EACCES' || error.code === 'EPERM') {
       throw new Error('Cannot write to the chosen folder. Try --app-dir "$HOME/Applications" without sudo.');

@@ -49,7 +49,6 @@ export default function App() {
   }, []);
 
   const refresh = useCallback(async (force = false) => {
-    if (!force && manualRefresh.current) return;
     const id = ++requestId.current;
     const enabled = Object.entries(settings.enabled).filter(([, v]) => v).map(([k]) => k);
     try {
@@ -107,7 +106,12 @@ export default function App() {
 
   useEffect(() => {
     refresh();
-    const iv = setInterval(refresh, settings.refreshSecs * 1000);
+  }, [refresh]);
+
+  useEffect(() => {
+    const iv = setInterval(() => {
+      if (!manualRefresh.current) refresh();
+    }, settings.refreshSecs * 1000);
     return () => clearInterval(iv);
   }, [refresh, settings.refreshSecs]);
 

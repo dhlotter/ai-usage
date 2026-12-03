@@ -4,7 +4,7 @@ import { createServer } from 'vite';
 
 const server = await createServer({ server: { middlewareMode: true, ws: false, watch: null } });
 after(() => server.close());
-const { DEFAULT_SETTINGS, worstWindow, displayPct, trayDisplay, refreshAge } = await server.ssrLoadModule('/src/shared.tsx');
+const { DEFAULT_SETTINGS, worstWindow, displayPct, trayDisplay, refreshAge, selectTrayProvider } = await server.ssrLoadModule('/src/shared.tsx');
 
 const model = { kind: 'model', label: '5 hour', used_percent: 15, resets_at_unix: 111 };
 const tool = { kind: 'tool', label: 'Tool calls', used_percent: 100, resets_at_unix: 222 };
@@ -39,6 +39,13 @@ test('unavailable menu bar metrics do not display an unrelated quota', () => {
   assert.equal(trayDisplay({ auth_state: 'ok', windows: [model] }, 'remaining:Weekly', 100), null);
   assert.equal(trayDisplay({ auth_state: 'network_error', windows: [model] }, 'used:', 100), null);
   assert.equal(trayDisplay({ auth_state: 'ok', windows: [{ ...model, resets_at_unix: 0 }] }, 'reset:', 100), null);
+});
+
+test('icon only restores a quota for the same provider but not a different one', () => {
+  const settings = { ...DEFAULT_SETTINGS, trayProvider: 'antigravity', trayMetric: 'used:Claude wk' };
+  const hidden = { ...settings, ...selectTrayProvider(settings, null) };
+  assert.equal(selectTrayProvider(hidden, 'antigravity').trayMetric, 'used:Claude wk');
+  assert.equal(selectTrayProvider(hidden, 'codex').trayMetric, 'used:');
 });
 
 test('refresh age uses the reading time and progresses to hours and days', () => {

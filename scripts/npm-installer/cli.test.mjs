@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -63,11 +63,27 @@ test('install succeeds without downloading when already up to date', requiresMac
 });
 
 test('install leaves a newer version alone without downloading', requiresMac, async t => {
-  const { dir, plist, original } = await appFixture(t, '0.2.10');
+  const [major, minor, patch] = appVersion.split('.').map(Number);
+  const newer = `${major}.${minor}.${patch + 1}`;
+  const { dir, plist, original } = await appFixture(t, newer);
   const result = spawnSync(process.execPath, [cli, 'install', '--app-dir', dir], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /0\.2\.10 is newer/);
+  assert.ok(result.stdout.includes(`${newer} is newer`));
   assert.doesNotMatch(result.stdout, /Downloading/);
+  assert.equal(await readFile(plist, 'utf8'), original);
+});
+
+test('a later invocation restores an interrupted update before checking the version', requiresMac, async t => {
+  const { dir, plist, original } = await appFixture(t, appVersion);
+  // spawnSync has already reaped this process when it returns.
+  const { pid } = spawnSync('/usr/bin/true');
+  const previous = join(await mkdtemp(join(dir, `.ai-usage-${pid}-`)), 'previous');
+  await mkdir(previous);
+  await rename(join(dir, 'AI Usage.app'), join(previous, 'AI Usage.app'));
+  const result = spawnSync(process.execPath, [cli, 'install', '--app-dir', dir], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Restored AI Usage.*interrupted update/);
+  assert.match(result.stdout, /already up to date/);
   assert.equal(await readFile(plist, 'utf8'), original);
 });
 
