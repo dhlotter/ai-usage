@@ -3,6 +3,8 @@
 A small macOS menu bar app showing how much of your AI coding limits you have used.
 One icon, a percentage on hover, a click for the detail. Nothing else.
 
+[Install AI Usage](#install)
+
 <p align="center">
   <img src="docs/screenshot.png" alt="The AI Usage popover, showing Claude Code, Codex and GLM usage bars" width="380">
 </p>
@@ -17,7 +19,7 @@ providers, a bundled CLI, the lot. It is genuinely good and if you want breadth
 you should use it: `brew install --cask steipete/tap/codexbar`.
 
 I tried it and it was busier than I wanted, so I carried on with mine. This
-supports three: **Claude Code**, **Codex**, and **GLM** through ZCode, each
+supports **Claude Code**, **Codex**, **GLM**, and **Antigravity**, each
 toggled on or off in Settings, so you see only the ones you use. Nothing else.
 
 I have been running it daily since. Putting it up in case someone wants the
@@ -29,49 +31,91 @@ smaller version.
 
 - **Menu bar icon** with every provider's usage in the hover tooltip, and an optional countdown next to it
 - **Click for a popover** with a bar per limit window, the used percentage, and a live reset countdown
-- **Settings window** where each of the three providers can be switched on or off, plus general options
+- **Settings window** where each provider can be switched on or off, plus general options and an update check
 - **Notifications** when a provider crosses a threshold you choose
 - **Launch at login**
 
-Usage is shown as **used**, not remaining, so the bar fills and turns red as you approach the limit.
+Choose **Used** for a bar that fills towards the limit, or **Remaining** for a bar that drains as you use it. GLM tool calls have a separate bar and do not affect the model quota headline.
 
 ---
 
 ## Install
 
-Requires macOS 14 or later. Universal binary, Apple Silicon and Intel.
+Requires macOS 14 or later and works on both Apple Silicon and Intel. Both
+installers verify the download and install to `/Applications` by default.
+
+### 1. npm (recommended for installs and updates)
+
+Requires [Node.js](https://nodejs.org/) 22.18 or later. You don't need an npm
+account, and the app itself doesn't need Node.js to run.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dhlotter/ai-usage/main/install.sh | bash
+npx --prefer-online @dhlotter/ai-usage@latest install
 ```
 
-That downloads the latest release, verifies it against the checksum published
-with that release, installs to `/Applications`, and starts it.
+If `npx` asks whether to install the package, confirm. Run the same command to
+update. Quit AI Usage first if you are updating an older copy. The installer
+leaves your settings alone and does nothing if your version is current or newer.
 
-### If you would rather not pipe a script to bash
+### 2. Shell script (fresh installs without Node.js)
 
-Fair. Read it first:
+Download [the installer script](https://github.com/dhlotter/ai-usage/blob/main/install.sh),
+review it, then run it in Terminal:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dhlotter/ai-usage/main/install.sh -o install.sh
-less install.sh
-bash install.sh
+curl -fsSL https://raw.githubusercontent.com/dhlotter/ai-usage/main/install.sh -o install-ai-usage.sh && less install-ai-usage.sh
 ```
 
-Or skip it entirely and [build from source](#dev). Takes about a minute.
+If the download fails, stop. After reviewing the script, press **q**, then run:
 
-### Why a script and not a browser download
+```bash
+bash install-ai-usage.sh
+```
 
-The app is ad-hoc signed rather than notarised, because an Apple Developer
-account is $99 a year and this is free. macOS Gatekeeper enforces on the
-`com.apple.quarantine` attribute, which browsers set and `curl` does not, so a
-`.dmg` downloaded in Safari gets blocked while the same file fetched over the
-terminal does not. Nothing here disables or bypasses a security feature, the file
-is simply never quarantined, the same way every Homebrew formula install works.
+The script stops if AI Usage is already installed. To update without Node.js,
+quit AI Usage, move the old app to the Trash,
+then run the script again. Both installers accept `--app-dir "$HOME/Applications"`
+if you can't write to `/Applications`.
 
-The `.dmg` is on the [Releases](../../releases) page if you want it directly. You
-will need to allow it under System Settings, Privacy & Security, after the first
-launch attempt.
+### First launch
+
+Open **AI Usage** at the location printed by the installer. For the default
+location, open it from Applications in Finder or use Terminal:
+
+```bash
+open "/Applications/AI Usage.app"
+```
+
+AI Usage is not notarised. If macOS says **Apple could not verify** AI Usage on
+first launch, the app is already installed. You do not need to reinstall.
+
+1. Click **Done**, not **Move to Bin** (or **Move to Trash**).
+2. Open **System Settings > Privacy & Security** and scroll down to **Security**.
+3. If you trust the copy you installed, click **Open Anyway** for AI Usage and
+   confirm the next prompt.
+
+**Open Anyway** appears after you try to launch the app. The approval applies
+only to AI Usage. Once it opens, look for its icon in the menu bar. See
+[Apple's instructions](https://support.apple.com/en-us/102445).
+If macOS says the app is damaged or will harm your Mac, stop there and do not
+override the warning.
+
+### Already installed?
+
+**Settings > General > App** shows the version you are running. Click
+**Check for Updates** to compare it with the latest stable GitHub release. If an
+update is available, you can open the release page or copy the npm command.
+The app does not check in the background or install updates automatically.
+
+In **Settings > General > Menu bar**, choose a provider and what to show. A
+quota window can show percentage used, percentage remaining, or time until its
+reset. Choose **Icon only** to hide the text. The popover still opens on click.
+
+### Direct download
+
+Download the `.dmg` from [GitHub Releases](../../releases), open it, and drag
+`AI Usage.app` into Applications. The same [first launch](#first-launch) steps
+apply. You can also [build from source](#dev).
 
 ---
 
@@ -79,26 +123,23 @@ launch attempt.
 
 Worth being specific, since this app reads credentials.
 
-**It can reach exactly three network endpoints**, all of them the vendors' own APIs:
+The app uses these network services:
 
 | | |
 |---|---|
 | `api.anthropic.com` | Claude Code usage |
 | `chatgpt.com` | Codex usage |
 | `api.z.ai` | GLM usage |
+| Antigravity local service or the signed-in `agy` CLI | Antigravity quota |
+| `api.github.com` | Release metadata when you click Check for Updates |
 
-There is no telemetry, no analytics dependency, and nothing that phones home.
-Grep the source and check: every URL in the codebase is in that table or a docs
-link in the Settings window.
+There is no telemetry or analytics. The update check sends no provider data or credentials.
 
 **Keys only ever travel inward.** The app can store a key and report whether one
 exists, but never reads a stored key back out to the frontend, and passes it to
 `security` over stdin rather than on the command line where it would show up in
 the process list. Credential handling is all in
 [`src-tauri/src/providers.rs`](src-tauri/src/providers.rs).
-
-The whole thing is about 650 lines across the three core files. Small enough to
-read over a coffee, which is a better reason to trust it than any signature.
 
 ---
 
@@ -108,7 +149,8 @@ read over a coffee, which is a better reason to trust it than any signature.
 |---|---|---|---|
 | **Claude Code** | `api.anthropic.com/api/oauth/usage` | Keychain item Claude Code wrote (`Claude Code-credentials`) | 5-hour, weekly |
 | **Codex** | `chatgpt.com/backend-api/wham/usage` | `~/.codex/auth.json` | 5-hour, weekly |
-| **GLM** | `api.z.ai/api/monitor/usage/quota/limit` | Your Z.ai API key, in Settings | 5-hour |
+| **GLM** | `api.z.ai/api/monitor/usage/quota/limit` | Your Z.ai API key, in Settings | 5-hour model quota, separate tool calls |
+| **Antigravity** | Desktop app or editor hub, with `agy` CLI fallback | Sign in through Antigravity or `agy` | Quota windows reported by Antigravity |
 
 ### Why the credentials differ
 
@@ -123,6 +165,10 @@ Install and sign into the CLI once and they work with no further setup.
 GLM is the opposite: ZCode's stored OAuth token is rejected by the quota endpoint, while a
 normal Z.ai API key works. So GLM takes a key, entered in Settings and stored in the
 Keychain as `ai-usage-glm`.
+
+For Antigravity, AI Usage asks the desktop app or editor hub first. If neither
+reports quota, it uses a compatible, signed-in [Antigravity CLI](https://antigravity.google/product/antigravity-cli).
+The desktop app can stay closed when the CLI is signed in.
 
 **These endpoints are undocumented.** They can change or be locked down without notice.
 
@@ -142,6 +188,7 @@ src/
 src-tauri/src/
   lib.rs          Tray icon, popover positioning, settings window, autostart
   providers.rs    Fetching, caching, and API key storage
+  updates.rs      On-demand check against GitHub Releases
 ```
 
 Both windows load the same bundle. `main.tsx` renders one or the other based on
@@ -171,6 +218,11 @@ npm run tauri build -- --target universal-apple-darwin
 ```
 
 Output lands in `src-tauri/target/universal-apple-darwin/release/bundle/`.
+
+The npm installer lives in `scripts/npm-installer`. For a new app release,
+update its pinned app version and DMG checksum, test an upgrade from the
+previous app release, and publish a new npm package version. Publishing a DMG
+to GitHub alone does not change what `npx` installs.
 
 ---
 

@@ -1,4 +1,5 @@
 mod providers;
+mod updates;
 
 use tauri::{
     menu::{MenuBuilder, MenuItem, PredefinedMenuItem},
@@ -32,6 +33,7 @@ fn open_settings(app: tauri::AppHandle) {
 
     let built = tauri::WebviewWindowBuilder::new(&app, "settings", tauri::WebviewUrl::default())
         .title("AI Usage Settings")
+        .theme(Some(tauri::Theme::Dark))
         .inner_size(640.0, 460.0)
         .min_inner_size(560.0, 400.0)
         .resizable(true)
@@ -70,6 +72,7 @@ pub fn run() {
             providers::has_provider_key,
             providers::set_provider_key,
             providers::clear_provider_key,
+            updates::check_for_updates,
             update_tray,
             quit_app,
             open_settings,
@@ -91,7 +94,7 @@ pub fn run() {
                     effects: vec![WindowEffect::Popover],
                     state: Some(WindowEffectState::Active),
                     radius: Some(12.0),
-                    color: None,
+                    ..Default::default()
                 });
             }
 

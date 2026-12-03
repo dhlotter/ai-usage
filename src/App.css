@@ -1,9 +1,12 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
+  color-scheme: dark;
   --text:        rgba(255, 255, 255, 0.92);
-  --text-2:      rgba(255, 255, 255, 0.55);
-  --text-3:      rgba(255, 255, 255, 0.35);
+  --text-2:      #bec3cc;
+  --text-3:      #a5abb6;
+  --popover-backdrop: rgba(28, 30, 34, 0.94);
+  --focus-ring:  #b5d5ff;
   --separator:   rgba(255, 255, 255, 0.08);
   --separator-2: rgba(255, 255, 255, 0.05);
   --surface:     transparent;
@@ -30,6 +33,14 @@ html, body, #root {
 
 input, select { font-family: inherit; cursor: pointer; }
 
+:is(button, input, select, a):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Keep the tint over the native material without changing the measured app height. */
+html:has(.app) { background: var(--popover-backdrop) !important; }
+
 .app {
   display: flex;
   flex-direction: column;
@@ -49,7 +60,11 @@ input, select { font-family: inherit; cursor: pointer; }
   font-weight: 700;
   letter-spacing: -0.01em;
 }
-.titlebar-right { display: flex; gap: 2px; -webkit-app-region: no-drag; }
+.titlebar-name { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+.titlebar-meta { color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.titlebar-right { display: flex; align-items: center; gap: 2px; -webkit-app-region: no-drag; }
+.titlebar-right time { margin-right: 4px; }
+.icon-btn:disabled { opacity: 0.6; cursor: default; }
 
 .icon-btn {
   background: transparent;
@@ -97,10 +112,7 @@ input, select { font-family: inherit; cursor: pointer; }
   font-size: 12px;
 }
 
-/* Each provider sits on a wash of its own hue, so the areas separate by colour
-   rather than by a rule. --wash-a/--wash-b/--edge are set per card in App.tsx,
-   and switch to the warning hue once a provider is actually in danger, so brand
-   colour never competes with the signal that matters. */
+/* Brand wash at rest, warning wash when a model quota runs low. */
 .provider-card {
   padding: 11px 12px 12px;
   border-radius: 9px;
@@ -110,7 +122,7 @@ input, select { font-family: inherit; cursor: pointer; }
   flex-direction: column;
   gap: 8px;
 }
-.provider-card.dimmed { opacity: 0.62; }
+.provider-card.dimmed .provider-icon { opacity: 0.62; }
 
 .provider-head {
   display: flex;
@@ -152,11 +164,10 @@ input, select { font-family: inherit; cursor: pointer; }
 }
 .provider-status {
   font-size: 12px;
-  color: var(--text-3);
+  color: var(--text-2);
 }
 
-/* One line per window: label, meter, reset. The track sits darker than the
-   wash behind it so a filled bar reads at any tint. */
+/* One line per window: label, meter, reset. */
 .provider-window {
   display: flex;
   align-items: center;
@@ -188,7 +199,12 @@ input, select { font-family: inherit; cursor: pointer; }
 .progress-fill {
   height: 100%;
   border-radius: 2px;
-  transition: width 0.42s cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: left;
+  transition: transform 0.42s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-fill { transition: none; }
 }
 
 .provider-detail {
@@ -196,15 +212,6 @@ input, select { font-family: inherit; cursor: pointer; }
   justify-content: space-between;
   font-size: 12px;
   color: var(--text-2);
-  font-variant-numeric: tabular-nums;
-}
-
-/* ── Footer ─────────────────────────────────────────────────────── */
-.footer {
-  padding: 8px 16px 10px;
-  font-size: 10px;
-  color: var(--text-3);
-  text-align: center;
   font-variant-numeric: tabular-nums;
 }
 
@@ -259,7 +266,6 @@ input, select { font-family: inherit; cursor: pointer; }
   border: 1px solid var(--separator);
   border-radius: 6px;
   padding: 5px 8px;
-  outline: none;
 }
 .key-input:focus { border-color: var(--blue); }
 .key-input::placeholder { color: var(--text-3); }
@@ -316,6 +322,10 @@ input, select { font-family: inherit; cursor: pointer; }
 }
 .toggle.on .toggle-knob { transform: translateX(13px); }
 
+@media (prefers-reduced-motion: reduce) {
+  .toggle, .toggle-knob { transition: none; }
+}
+
 /* ── Native select ──────────────────────────────────────────────── */
 .native-select {
   appearance: none;
@@ -332,10 +342,8 @@ input, select { font-family: inherit; cursor: pointer; }
   border-radius: 5px;
   padding: 4px 22px 4px 8px;
   cursor: pointer;
-  outline: none;
 }
 .native-select:hover { background-color: rgba(255, 255, 255, 0.12); }
-.native-select:focus { box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.4); }
 .native-select.disabled, .native-select:disabled {
   opacity: 0.4;
   cursor: not-allowed;

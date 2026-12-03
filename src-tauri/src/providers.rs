@@ -2,9 +2,13 @@ use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::{fs::{symlink, PermissionsExt}, net::UnixStream, process::CommandExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const USER_AGENT: &str = "ai-usage-monitor/0.1";
 /// Bounds the request rate for every caller at once. Two windows polling
@@ -16,9 +20,7 @@ const ERROR_BACKOFF_SECS: i64 = 60;
 const RATE_LIMITED_BACKOFF_SECS: i64 = 120;
 /// However long a server asks us to wait, stop hiding the numbers after this.
 const MAX_BACKOFF_SECS: i64 = 600;
-/// The IDE is not open yet, which is far more likely to resolve on its own
-/// within seconds than a real auth failure is, most often because this app
-/// starts at login before the IDE has had a chance to.
+/// A missing local source can resolve as soon as the user opens Antigravity.
 const AG_NOT_RUNNING_BACKOFF_SECS: i64 = 10;
 /// Every provider, in display order. The cached-paint path walks this, so a new
 /// provider missing from it would simply never appear on a cold start.
@@ -71,6 +73,15 @@ fn put_good(id: &str, result: ProviderUsage) {
     if let Ok(mut map) = auth_fails().lock() { map.remove(id); }
 }
 
+fn publish_quota(id: &str, mut result: ProviderUsage) -> ProviderUsage {
+    if !result.windows.is_empty() {
+        result.updated_at_unix = Some(Local::now().timestamp());
+    }
+    put_good(id, result.clone());
+    put_cache(id, result.clone(), MIN_FETCH_INTERVAL_SECS);
+    result
+}
+
 /// Consecutive credential failures per provider since the last good reading.
 fn auth_fails() -> &'static Mutex<HashMap<String, u32>> {
     static F: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
@@ -107,12 +118,18 @@ fn degrade(id: &str, failure: ProviderUsage, backoff_secs: i64) -> ProviderUsage
     failure
 }
 
-/// One limit window. Providers report anywhere from one of these to four, on
-/// windows that are not always a tidy five-hour plus weekly pair, so they are a
-/// list rather than fixed slots. Every window ranks equally: the frontend picks
-/// whichever is closest to its limit, because that is the one that stops you.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaKind {
+    #[default]
+    Model,
+    Tool,
+}
+
+/// One limit window. Tool limits are shown separately from model usage.
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct UsageWindow {
+    pub kind: QuotaKind,
     pub label: String,
     pub used_percent: f64,
     /// 0 when the provider reports no reset time, which reads as "ready".
@@ -121,12 +138,13 @@ pub struct UsageWindow {
 
 impl UsageWindow {
     fn new(label: &str, used_percent: f64, resets_at_unix: i64) -> Self {
-        Self { label: label.into(), used_percent, resets_at_unix }
+        Self { kind: QuotaKind::Model, label: label.into(), used_percent, resets_at_unix }
     }
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct ProviderUsage {
+    pub updated_at_unix: Option<i64>,
     pub id: String,
     pub display_name: String,
     pub short_label: String,
@@ -254,9 +272,7 @@ fn fetch_claude() -> ProviderUsage {
         u.windows.push(UsageWindow::new("Weekly", pct,
             body["seven_day"]["resets_at"].as_str().and_then(iso_to_unix).unwrap_or(0)));
     }
-    put_good("claude", u.clone());
-    put_cache("claude", u.clone(), MIN_FETCH_INTERVAL_SECS);
-    u
+    publish_quota("claude", u)
 }
 
 // ── Codex (ChatGPT) ─────────────────────────────────────────────────
@@ -340,9 +356,7 @@ fn fetch_codex() -> ProviderUsage {
             u.windows.push(UsageWindow::new(&label, pct, w["reset_at"].as_i64().unwrap_or(0)));
         }
     }
-    put_good("codex", u.clone());
-    put_cache("codex", u.clone(), MIN_FETCH_INTERVAL_SECS);
-    u
+    publish_quota("codex", u)
 }
 
 // ── GLM (Z.ai coding plan) ──────────────────────────────────────────
@@ -401,37 +415,35 @@ fn fetch_glm() -> ProviderUsage {
     u.auth_state = "ok".into();
     u.plan_type = body["data"]["level"].as_str().map(String::from);
 
-    // TOKENS_LIMIT is the rolling coding-token window, the one that blocks you.
-    // TIME_LIMIT is a daily allowance for the built-in tools (search, zread);
-    // exhausting it costs you those tools inside a session, so it earns a row.
-    if let Some(limits) = body["data"]["limits"].as_array() {
-        let at = |kind: &str| limits.iter().find(|l| l["type"].as_str() == Some(kind)).cloned();
-        // A freshly reset window comes back as percentage 0 with no
-        // nextResetTime at all, so the reset time never gates the window.
-        if let Some(t) = at("TOKENS_LIMIT") {
-            u.windows.push(UsageWindow::new("5 hour",
-                t["percentage"].as_f64().unwrap_or(0.0),
-                t["nextResetTime"].as_i64().map(|ms| ms / 1000).unwrap_or(0)));
-        }
-        if let Some(t) = at("TIME_LIMIT") {
-            u.windows.push(UsageWindow::new("Tools",
-                t["percentage"].as_f64().unwrap_or(0.0),
-                t["nextResetTime"].as_i64().map(|ms| ms / 1000).unwrap_or(0)));
-        }
-    }
-    put_good("glm", u.clone());
-    put_cache("glm", u.clone(), MIN_FETCH_INTERVAL_SECS);
-    u
+    u.windows = glm_windows(&body["data"]["limits"]);
+    publish_quota("glm", u)
+}
+
+fn glm_windows(limits: &Value) -> Vec<UsageWindow> {
+    let Some(limits) = limits.as_array() else { return Vec::new() };
+    // TIME_LIMIT covers built-in tools such as search and zread, not model tokens.
+    [
+        ("TOKENS_LIMIT", "5 hour", QuotaKind::Model),
+        ("TIME_LIMIT", "Tool calls", QuotaKind::Tool),
+    ]
+    .into_iter()
+    .filter_map(|(limit_type, label, kind)| {
+        let limit = limits.iter().find(|l| l["type"].as_str() == Some(limit_type))?;
+        Some(UsageWindow {
+            kind,
+            label: label.into(),
+            used_percent: limit["percentage"].as_f64().unwrap_or(0.0),
+            // A freshly reset window may omit nextResetTime.
+            resets_at_unix: limit["nextResetTime"].as_i64().map(|ms| ms / 1000).unwrap_or(0),
+        })
+    })
+    .collect()
 }
 
 // ── Antigravity ─────────────────────────────────────────────────────
 //
-// The odd one out. Antigravity has no readable stored credential: the one on
-// disk is a dead artifact that signing in never refreshes. Quota lives behind
-// an RPC on a language server the IDE starts, whose port and CSRF token are
-// generated per launch and only discoverable from its command line. So this is
-// the single provider that scrapes a process instead of reading a credential,
-// and it only reports while the IDE is open.
+// Prefer the running desktop or editor server, then ask the official CLI for
+// quota using its own sign-in. AI Usage never handles the CLI's credentials.
 
 const AG_RPC: &str = "exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
 /// Covers both apps: `Antigravity IDE.app` bundles `language_server_macos_arm`,
@@ -481,7 +493,11 @@ fn ag_endpoints() -> Vec<(u16, String)> {
     endpoints
 }
 
-fn fetch_antigravity() -> ProviderUsage {
+fn fetch_antigravity(force: bool) -> ProviderUsage {
+    // Settings and the popover can fetch concurrently before either caches a result.
+    static FETCH: Mutex<()> = Mutex::new(());
+    let _guard = FETCH.lock().unwrap_or_else(|e| e.into_inner());
+    if force { invalidate("antigravity"); }
     if let Some(c) = cached("antigravity") { return c; }
 
     let mut u = ProviderUsage {
@@ -493,17 +509,11 @@ fn fetch_antigravity() -> ProviderUsage {
     };
 
     let endpoints = ag_endpoints();
-    if endpoints.is_empty() {
-        // Not a sign-in problem: there is no credential to hold, only a live IDE.
-        u.auth_state = "not_running".into();
-        u.auth_error = Some("Open Antigravity to read its quota. It keeps no reusable credential on disk.".into());
-        return degrade("antigravity", u, AG_NOT_RUNNING_BACKOFF_SECS);
-    }
-
     // Plain HTTP only: some of these ports serve it unencrypted, and the rest
     // present a self-signed certificate no client should be taught to accept.
-    let body = endpoints.iter().find_map(|(port, token)| {
-        ureq::post(&format!("http://127.0.0.1:{port}/{AG_RPC}"))
+    let local = ureq::AgentBuilder::new().redirects(0).build();
+    let windows = endpoints.iter().find_map(|(port, token)| {
+        local.post(&format!("http://127.0.0.1:{port}/{AG_RPC}"))
             .set("Content-Type", "application/json")
             .set("X-Codeium-Csrf-Token", token)
             .set("Connect-Protocol-Version", "1")
@@ -512,24 +522,162 @@ fn fetch_antigravity() -> ProviderUsage {
             .send_string(r#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en","ideVersion":"unknown"}}"#)
             .ok()
             .and_then(|r| r.into_json::<Value>().ok())
-            .filter(|v| v["response"]["groups"].is_array())
+            .map(|v| ag_windows(&v["response"]["groups"], false))
+            .filter(|windows| !windows.is_empty())
     });
 
-    let Some(body) = body else {
-        u.auth_state = "network_error".into();
-        u.auth_error = Some("Found Antigravity but its quota service did not answer.".into());
-        return degrade("antigravity", u, ERROR_BACKOFF_SECS);
+    u.windows = match windows.map(Ok).unwrap_or_else(fetch_ag_cli) {
+        Ok(windows) => windows,
+        Err(AgCliError::Missing) if endpoints.is_empty() => {
+            u.auth_state = "not_running".into();
+            u.auth_error = Some("Open Antigravity, or install agy and sign in from Terminal.".into());
+            return cache_ag_failure(u, AG_NOT_RUNNING_BACKOFF_SECS);
+        }
+        Err(error) => {
+            u.auth_state = "network_error".into();
+            u.auth_error = Some(error.message().into());
+            return cache_ag_failure(u, ERROR_BACKOFF_SECS);
+        }
     };
 
     u.auth_state = "ok".into();
+    publish_quota("antigravity", u)
+}
 
+fn cache_ag_failure(failure: ProviderUsage, backoff_secs: i64) -> ProviderUsage {
+    // Once both sources fail, do not present the last reading as live quota.
+    if let Ok(mut map) = last_good().lock() { map.remove("antigravity"); }
+    put_cache("antigravity", failure.clone(), backoff_secs);
+    failure
+}
+
+#[derive(Debug)]
+enum AgCliError {
+    Missing,
+    Outdated,
+    Unavailable,
+}
+
+impl AgCliError {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Missing => "The Antigravity server did not answer. Install and sign in to agy to read quota without it.",
+            Self::Outdated => "Update agy to read quota without opening Antigravity.",
+            Self::Unavailable => "agy did not return quota. Check your connection and run agy in Terminal to confirm you are signed in.",
+        }
+    }
+}
+
+fn compatible_ag_cli(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    mut version: impl FnMut(&Path) -> Result<Vec<u8>, AgCliError>,
+) -> Result<PathBuf, AgCliError> {
+    let mut error = AgCliError::Missing;
+    for path in candidates.into_iter().filter(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)) {
+        match version(&path) {
+            Ok(output) if ag_version_supports_usage(&output) => return Ok(path),
+            Ok(_) if matches!(error, AgCliError::Missing) => error = AgCliError::Outdated,
+            Err(err) => error = err,
+            _ => {}
+        }
+    }
+    Err(error)
+}
+
+fn fetch_ag_cli() -> Result<Vec<UsageWindow>, AgCliError> {
+    let home = dirs::home_dir().ok_or(AgCliError::Missing)?;
+    let workspace = tempfile::tempdir().map_err(|_| AgCliError::Unavailable)?;
+    // A passive quota check must not open the browser if Google sign-in is needed.
+    for name in ["open", "xdg-open"] {
+        symlink("/usr/bin/false", workspace.path().join(name)).map_err(|_| AgCliError::Unavailable)?;
+    }
+    let search = std::env::join_paths([workspace.path(), Path::new("/usr/bin"), Path::new("/bin"), Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")])
+        .map_err(|_| AgCliError::Unavailable)?;
+    let command = |path: &Path, args: &[&str], timeout| {
+        let mut cmd = Command::new(path);
+        cmd.args(args).current_dir(workspace.path()).env_clear()
+            .env("HOME", &home).env("PATH", &search).env("TERM", "dumb")
+            .env("BROWSER", "/usr/bin/false").env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        bounded_ag_output(cmd, timeout).map_err(|_| AgCliError::Unavailable)
+    };
+    // Older builds might treat /usage as a model prompt instead of a command.
+    let path = compatible_ag_cli(
+        [home.join(".local/bin/agy"), PathBuf::from("/opt/homebrew/bin/agy"), PathBuf::from("/usr/local/bin/agy")],
+        |path| command(path, &["--version"], Duration::from_secs(2)),
+    )?;
+    let output = command(&path, &["-p", "/usage", "--output-format", "json", "--sandbox", "--print-timeout", "8s"], Duration::from_secs(12))?;
+    let windows = ag_cli_windows(&output);
+    if windows.is_empty() { Err(AgCliError::Unavailable) } else { Ok(windows) }
+}
+
+fn ag_version_supports_usage(output: &[u8]) -> bool {
+    let Ok(output) = std::str::from_utf8(output) else { return false };
+    let mut parts = output.trim().trim_start_matches('v').split('.').map(str::parse::<u32>);
+    matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) if (major, minor, patch) >= (1, 1, 11))
+}
+
+fn bounded_ag_output(mut cmd: Command, timeout: Duration) -> io::Result<Vec<u8>> {
+    const MAX_OUTPUT: usize = 256 * 1024;
+    // Nonblocking reads avoid hanging on stdout even if a child inherits it.
+    let (mut reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    let mut child = cmd.stdin(Stdio::null()).stderr(Stdio::null())
+        .stdout(Stdio::from(OwnedFd::from(writer))).process_group(0).spawn()?;
+    drop(cmd);
+    let deadline = Instant::now() + timeout;
+    let mut output = Vec::new();
+    let mut bytes = [0; 8192];
+    let mut eof = false;
+    let failure = loop {
+        if Instant::now() >= deadline { break io::Error::new(io::ErrorKind::TimedOut, "agy timed out"); }
+        match reader.read(&mut bytes) {
+            Ok(0) => eof = true,
+            Ok(n) if output.len() + n <= MAX_OUTPUT => {
+                output.extend_from_slice(&bytes[..n]);
+                continue;
+            }
+            Ok(_) => break io::Error::other("agy output exceeded limit"),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
+            Err(e) => break e,
+        }
+        if eof {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(output),
+                Ok(Some(_)) => return Err(io::Error::other("agy exited unsuccessfully")),
+                Ok(None) => {},
+                Err(e) => break e,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // The still-owned child leads its own process group. Never signal an existing agy session.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL); }
+    let _ = child.wait();
+    Err(failure)
+}
+
+fn ag_cli_windows(output: &[u8]) -> Vec<UsageWindow> {
+    let Ok(body) = serde_json::from_slice::<Value>(output) else { return Vec::new() };
+    if body["command"]["name"].as_str() != Some("usage") || body["num_turns"].as_u64() != Some(0) {
+        return Vec::new();
+    }
+    ag_windows(&body["command"]["data"]["groups"], true)
+}
+
+fn ag_windows(groups: &Value, cli: bool) -> Vec<UsageWindow> {
+    let (name, fraction, reset) = if cli { ("name", "remaining_fraction", "reset_time") }
+        else { ("displayName", "remainingFraction", "resetTime") };
+    let mut windows = Vec::new();
     // Each group is an independent pool with its own windows: the reset times
     // differ and they drain separately, so they are never merged.
-    for group in body["response"]["groups"].as_array().into_iter().flatten() {
-        let pool = match group["displayName"].as_str() {
-            Some(n) if n.starts_with("Gemini") => "Gemini",
-            Some(_) => "Claude",
-            None => continue,
+    for group in groups.as_array().into_iter().flatten() {
+        let pool = match group[name].as_str() {
+            Some("Gemini Models") => "Gemini",
+            Some(n) if n.starts_with("Claude") => "Claude",
+            Some(n) if !n.trim().is_empty() => n,
+            _ => continue,
         };
         // The API lists weekly before the five hour window; every card reads
         // shortest window first, so the buckets are ordered rather than taken
@@ -544,23 +692,22 @@ fn fetch_antigravity() -> ProviderUsage {
         for bucket in buckets {
             // Reported as the fraction still available, the inverse of every
             // other provider, so invert it to keep "used" consistent.
-            let Some(remaining) = bucket["remainingFraction"].as_f64() else { continue };
+            if bucket["enabled"].as_bool() == Some(false) { continue; }
+            let Some(remaining) = bucket[fraction].as_f64().filter(|n| (0.0..=1.0).contains(n)) else { continue };
             let short = match bucket["window"].as_str() {
                 Some("5h") => "5h",
                 Some("weekly") => "wk",
                 other => other.unwrap_or("?"),
             };
-            u.windows.push(UsageWindow::new(
+            windows.push(UsageWindow::new(
                 &format!("{pool} {short}"),
                 (1.0 - remaining) * 100.0,
-                bucket["resetTime"].as_str().and_then(iso_to_unix).unwrap_or(0),
+                bucket[reset].as_str().and_then(iso_to_unix).unwrap_or(0),
             ));
         }
     }
 
-    put_good("antigravity", u.clone());
-    put_cache("antigravity", u.clone(), MIN_FETCH_INTERVAL_SECS);
-    u
+    windows
 }
 
 // ── API key storage ─────────────────────────────────────────────────
@@ -705,14 +852,24 @@ mod tests {
             r#"{"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":0}]}}"#,
         ).unwrap();
 
-        let t = body["data"]["limits"].as_array().unwrap().iter()
-            .find(|l| l["type"].as_str() == Some("TOKENS_LIMIT")).unwrap().clone();
-        let w = UsageWindow::new("5 hour",
-            t["percentage"].as_f64().unwrap_or(0.0),
-            t["nextResetTime"].as_i64().map(|ms| ms / 1000).unwrap_or(0));
-
+        let windows = glm_windows(&body["data"]["limits"]);
+        assert_eq!(windows.len(), 1);
+        let w = &windows[0];
         assert_eq!(w.used_percent, 0.0);
         assert_eq!(w.resets_at_unix, 0, "no countdown, rather than no window");
+    }
+
+    #[test]
+    fn glm_tool_calls_are_not_model_usage() {
+        let limits = serde_json::json!([
+            {"type":"TIME_LIMIT", "percentage":100, "nextResetTime":222000},
+            {"type":"TOKENS_LIMIT", "percentage":15, "nextResetTime":111000}
+        ]);
+        let windows = serde_json::to_value(glm_windows(&limits)).unwrap();
+        assert_eq!(windows, serde_json::json!([
+            {"kind":"model", "label":"5 hour", "used_percent":15.0, "resets_at_unix":111},
+            {"kind":"tool", "label":"Tool calls", "used_percent":100.0, "resets_at_unix":222}
+        ]));
     }
 
     #[test]
@@ -746,30 +903,7 @@ mod tests {
             {"bucketId":"3p-5h","window":"5h","remainingFraction":1,"resetTime":"2026-09-12T16:45:07Z"}]}
         ]}}"#).unwrap();
 
-        let mut windows = Vec::new();
-        for group in body["response"]["groups"].as_array().into_iter().flatten() {
-            let pool = match group["displayName"].as_str() {
-                Some(n) if n.starts_with("Gemini") => "Gemini",
-                Some(_) => "Claude",
-                None => continue,
-            };
-            let mut buckets: Vec<&Value> = group["buckets"].as_array().into_iter().flatten().collect();
-            buckets.sort_by_key(|b| match b["window"].as_str() {
-                Some("5h") => 0,
-                Some("weekly") => 1,
-                _ => 2,
-            });
-            for bucket in buckets {
-                let Some(remaining) = bucket["remainingFraction"].as_f64() else { continue };
-                let short = match bucket["window"].as_str() {
-                    Some("5h") => "5h",
-                    Some("weekly") => "wk",
-                    other => other.unwrap_or("?"),
-                };
-                windows.push(UsageWindow::new(&format!("{pool} {short}"), (1.0 - remaining) * 100.0,
-                    bucket["resetTime"].as_str().and_then(iso_to_unix).unwrap_or(0)));
-            }
-        }
+        let windows = ag_windows(&body["response"]["groups"], false);
 
         let labels: Vec<&str> = windows.iter().map(|w| w.label.as_str()).collect();
         assert_eq!(
@@ -779,6 +913,90 @@ mod tests {
         );
         assert!((windows[0].used_percent - 6.0).abs() < 0.001, "0.94 remaining is 6% used");
         assert_eq!(windows[3].used_percent, 0.0, "fully remaining is nothing used");
+    }
+
+    #[test]
+    fn antigravity_cli_parses_only_measured_quota() {
+        let report = serde_json::json!({"num_turns": 0, "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.98},
+                {"window": "5h", "remaining_fraction": 0.0, "reset_time": "2026-12-03T14:00:00Z"},
+                {"window": "unknown", "remaining_fraction": null},
+                {"window": "invalid", "remaining_fraction": -1},
+                {"window": "disabled", "remaining_fraction": 0, "enabled": false}
+            ]}
+        ]}}});
+        let windows = ag_cli_windows(report.to_string().as_bytes());
+        assert_eq!(windows.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(), ["Gemini 5h", "Gemini wk"]);
+        assert_eq!(windows[0].used_percent, 100.0, "zero remaining is measured, not missing");
+        assert_eq!(windows[0].resets_at_unix, iso_to_unix("2026-12-03T14:00:00Z").unwrap());
+        assert!((windows[1].used_percent - 2.0).abs() < 0.001);
+
+        let mut not_quota = report;
+        not_quota["num_turns"] = 1.into();
+        assert!(ag_cli_windows(not_quota.to_string().as_bytes()).is_empty());
+        assert!(ag_cli_windows(b"not json").is_empty());
+    }
+
+    #[test]
+    fn antigravity_cli_version_guards_slash_command() {
+        assert!(ag_version_supports_usage(b"1.1.11\n"));
+        assert!(ag_version_supports_usage(b"1.5.20\n"));
+        assert!(!ag_version_supports_usage(b"1.1.10\n"));
+        assert!(!ag_version_supports_usage(b"unrecognized output"));
+    }
+
+    #[test]
+    fn antigravity_cli_prefers_a_supported_installation_over_an_older_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("old-agy");
+        let current = temp.path().join("current-agy");
+        for path in [&old, &current] {
+            std::fs::write(path, b"").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let selected = compatible_ag_cli([old.clone(), current.clone()], |path| {
+            Ok(if path == old { b"1.1.10" } else { b"1.1.11" }.to_vec())
+        });
+        assert_eq!(selected.unwrap(), current);
+    }
+
+    #[test]
+    fn antigravity_cli_output_is_bounded() {
+        let mut command = Command::new("/bin/echo");
+        command.arg("test output");
+        assert_eq!(bounded_ag_output(command, Duration::from_secs(2)).unwrap(), b"test output\n");
+
+        let mut command = Command::new("/bin/sleep");
+        command.arg("10");
+        assert_eq!(bounded_ag_output(command, Duration::from_millis(50)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        let command = Command::new("/usr/bin/yes");
+        assert_eq!(bounded_ag_output(command, Duration::from_secs(2)).unwrap_err().to_string(), "agy output exceeded limit");
+    }
+
+    #[test]
+    fn antigravity_failure_does_not_keep_showing_last_good_quota() {
+        put_good("antigravity", ProviderUsage { auth_state: "ok".into(), ..Default::default() });
+        let failure = ProviderUsage { auth_state: "network_error".into(), ..Default::default() };
+        let result = cache_ag_failure(failure, ERROR_BACKOFF_SECS);
+        assert_eq!(result.auth_state, "network_error");
+        assert_eq!(cached("antigravity").unwrap().auth_state, "network_error");
+        assert!(!last_good().lock().unwrap().contains_key("antigravity"));
+        invalidate("antigravity");
+    }
+
+    #[test]
+    fn an_empty_provider_selection_fetches_nothing() {
+        assert!(fetch_providers(Vec::new(), false).providers.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a signed-in Antigravity CLI and network access"]
+    fn antigravity_cli_live_quota() {
+        let windows = fetch_ag_cli().expect("read live quota from agy, without the local-server probe");
+        assert!(windows.iter().any(|window| window.resets_at_unix > 0));
+        println!("Read {} quota windows directly from agy", windows.len());
     }
 
     #[test]
@@ -814,13 +1032,29 @@ mod tests {
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct ProvidersResponse {
     pub providers: Vec<ProviderUsage>,
-    pub last_updated: String,
-    pub now_unix: i64,
+    pub updated_at_unix: Option<i64>,
+}
+
+impl ProvidersResponse {
+    fn from_readings(providers: Vec<ProviderUsage>) -> Self {
+        let updated_at_unix = providers.iter().filter_map(|p| p.updated_at_unix).max();
+        Self { providers, updated_at_unix }
+    }
 }
 
 #[tauri::command]
-pub fn get_providers(enabled: Vec<String>) -> ProvidersResponse {
-    let want = |id: &str| enabled.is_empty() || enabled.iter().any(|e| e == id);
+pub async fn get_providers(enabled: Vec<String>) -> Result<ProvidersResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || fetch_providers(enabled, false))
+        .await.map_err(|e| e.to_string())
+}
+
+fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
+    let want = |id: &str| enabled.iter().any(|e| e == id);
+    if force {
+        for id in PROVIDER_IDS.iter().filter(|id| **id != "antigravity" && want(id)) {
+            invalidate(id);
+        }
+    }
 
     // Fetched in parallel: run back to back these take the sum of all three
     // (~1.8s), which is long enough to show an empty popover on a cold start.
@@ -829,16 +1063,11 @@ pub fn get_providers(enabled: Vec<String>) -> ProvidersResponse {
     if want("claude") { handles.push(std::thread::spawn(fetch_claude)); }
     if want("codex") { handles.push(std::thread::spawn(fetch_codex)); }
     if want("glm") { handles.push(std::thread::spawn(fetch_glm)); }
-    if want("antigravity") { handles.push(std::thread::spawn(fetch_antigravity)); }
+    if want("antigravity") { handles.push(std::thread::spawn(move || fetch_antigravity(force))); }
 
     let providers: Vec<ProviderUsage> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
 
-    let now = Local::now();
-    ProvidersResponse {
-        providers,
-        last_updated: now.format("%H:%M:%S").to_string(),
-        now_unix: now.timestamp(),
-    }
+    ProvidersResponse::from_readings(providers)
 }
 
 /// Whatever is already known for these providers, with no network access.
@@ -855,7 +1084,7 @@ pub fn get_providers(enabled: Vec<String>) -> ProvidersResponse {
 /// rather than faked, so the row appears when it has something to say.
 #[tauri::command]
 pub fn get_cached_providers(enabled: Vec<String>) -> ProvidersResponse {
-    let want = |id: &str| enabled.is_empty() || enabled.iter().any(|e| e == id);
+    let want = |id: &str| enabled.iter().any(|e| e == id);
 
     let providers: Vec<ProviderUsage> = PROVIDER_IDS
         .iter()
@@ -865,12 +1094,7 @@ pub fn get_cached_providers(enabled: Vec<String>) -> ProvidersResponse {
         })
         .collect();
 
-    let now = Local::now();
-    ProvidersResponse {
-        providers,
-        last_updated: now.format("%H:%M:%S").to_string(),
-        now_unix: now.timestamp(),
-    }
+    ProvidersResponse::from_readings(providers)
 }
 
 /// Same as `get_providers`, but drops any cached result (including a "not
@@ -879,17 +1103,17 @@ pub fn get_cached_providers(enabled: Vec<String>) -> ProvidersResponse {
 /// "ignore that, check right now," most useful right after opening Antigravity
 /// while its language server was still mid-backoff from an earlier miss.
 #[tauri::command]
-pub fn force_refresh_providers(enabled: Vec<String>) -> ProvidersResponse {
-    let want = |id: &str| enabled.is_empty() || enabled.iter().any(|e| e == id);
-    for id in PROVIDER_IDS.iter().filter(|id| want(id)) {
-        invalidate(id);
-    }
-    get_providers(enabled)
+pub async fn force_refresh_providers(enabled: Vec<String>) -> Result<ProvidersResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || fetch_providers(enabled, true))
+        .await.map_err(|e| e.to_string())
 }
 
 /// Populate the cache at launch so the first click renders from a warm cache.
 /// Without this nothing is fetched until the webview has booted (~2.4s), and
 /// only then does the first request go out.
 pub fn warm_cache() {
-    std::thread::spawn(|| { get_providers(Vec::new()); });
+    // CLI probing waits until the webview knows whether Antigravity is enabled.
+    std::thread::spawn(|| {
+        fetch_providers(PROVIDER_IDS.iter().filter(|id| **id != "antigravity").map(|id| (*id).to_string()).collect(), false);
+    });
 }

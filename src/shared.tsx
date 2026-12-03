@@ -5,6 +5,7 @@ import { emit, listen } from '@tauri-apps/api/event';
 // ── Types ────────────────────────────────────────────────────────────
 
 export interface UsageWindow {
+  kind: 'model' | 'tool';
   label: string;
   used_percent: number;
   /** 0 when the provider reports no reset time, which reads as "ready". */
@@ -24,17 +25,26 @@ export interface ProviderUsage {
 
 export interface ProvidersResponse {
   providers: ProviderUsage[];
-  last_updated: string;
-  now_unix: number;
+  updated_at_unix: number | null;
 }
+
+export const TRAY_MODES = [
+  { id: 'remaining', label: 'Percentage remaining', suffix: 'remaining' },
+  { id: 'used', label: 'Percentage used', suffix: 'used' },
+  { id: 'reset', label: 'Reset countdown', suffix: 'reset' },
+] as const;
 
 export interface Settings {
   enabled: Record<string, boolean>;
   notificationsEnabled: boolean;
   alertPct: number;
   refreshSecs: number;
-  /** which provider's countdown to display in the menubar, or null for icon-only */
+  /** Which provider to show in the menu bar, or null for icon only. */
   trayProvider: string | null;
+  /** Remembers which provider owns the selected quota while the title is hidden. */
+  trayMetricProvider?: string;
+  /** Mode followed by a colon and an optional exact quota window label. */
+  trayMetric: string;
   /** Show what is left rather than what has been spent. */
   showRemaining: boolean;
 }
@@ -45,10 +55,22 @@ export const DEFAULT_SETTINGS: Settings = {
   alertPct: 80,
   refreshSecs: 60,
   trayProvider: null,
+  trayMetric: 'reset:',
   showRemaining: false,
 };
 
 export const ALERT_OPTIONS = [50, 75, 80, 90, 95];
+
+export function selectTrayProvider(settings: Settings, next: string | null): Partial<Settings> {
+  const previous = settings.trayProvider ?? settings.trayMetricProvider;
+  if (!next) return { trayProvider: null, trayMetricProvider: previous };
+  const mode = settings.trayMetric.split(':', 1)[0];
+  return {
+    trayProvider: next,
+    trayMetricProvider: next,
+    trayMetric: next === previous ? settings.trayMetric : `${mode}:`,
+  };
+}
 
 export const REFRESH_OPTIONS = [
   { value: 30, label: '30 seconds' },
@@ -98,8 +120,9 @@ export const PROVIDER_SETUP: Record<string, ProviderSetup> = {
     links: [{ label: 'Install Codex CLI', url: 'https://developers.openai.com/codex/cli/' }],
   },
   antigravity: {
-    how: 'Read from a running Antigravity app or the agy hub that an editor extension starts. Its quota is only available while one of them is running, so the card goes quiet when none is.',
-    links: [{ label: 'About Antigravity', url: 'https://antigravity.google/' }],
+    how: 'Reads quota from a running Antigravity app or editor hub. If neither can report quota, AI Usage uses the signed-in agy CLI. The desktop app can stay closed.',
+    command: 'agy',
+    links: [{ label: 'Install Antigravity CLI', url: 'https://antigravity.google/product/antigravity-cli' }],
   },
   glm: {
     how: 'Needs a Z.ai API key. The key from your coding plan reports its own quota.',
@@ -147,8 +170,34 @@ export function fmtCountdown(secsRemaining: number): string {
   return `${m}m`;
 }
 
-/// The window closest to its limit, which is the one that will actually stop you
-/// working. Headline number, tray tooltip and alerts all read from here.
+export function trayDisplay(provider: ProviderUsage | undefined, metric: string, now: number) {
+  if (!provider || provider.auth_state !== 'ok') return null;
+  const separator = metric.indexOf(':');
+  const mode = metric.slice(0, separator);
+  const label = metric.slice(separator + 1);
+  const window = label ? provider.windows.find(w => w.label === label) : worstWindow(provider);
+  if (!window) return null;
+  if (mode === 'reset') {
+    const value = window.resets_at_unix > 0 ? fmtCountdown(window.resets_at_unix - now) : null;
+    return value ? { text: value, detail: `${window.label}: ${value === 'Ready' ? 'ready' : `resets in ${value}`}` } : null;
+  }
+  if (mode !== 'remaining' && mode !== 'used') return null;
+  const text = `${Math.round(displayPct(window.used_percent, mode === 'remaining'))}%`;
+  return { text, detail: `${window.label}: ${text} ${mode}` };
+}
+
+const relativeTime = new Intl.RelativeTimeFormat('en', { style: 'short' });
+
+export function refreshAge(updated: number, now: number) {
+  const minutes = Math.max(0, Math.floor((now - updated) / 60));
+  if (minutes === 0) return 'Just now';
+  if (minutes < 60) return relativeTime.format(-minutes, 'minute');
+  if (minutes < 1440) return relativeTime.format(-Math.floor(minutes / 60), 'hour');
+  return relativeTime.format(-Math.floor(minutes / 1440), 'day');
+}
+
+/// The model window closest to its limit. Tool calls have a separate row and
+/// do not drive the headline, tray tooltip, countdown or usage alerts.
 ///
 /// Showing the 5-hour figure alone used to hide the window that matters: a
 /// weekly limit at 100% with three days left on the clock rendered as "0%"
@@ -156,7 +205,7 @@ export function fmtCountdown(secsRemaining: number): string {
 /// while you make coffee; a weekly one ends your week.
 export function worstWindow(p: ProviderUsage): UsageWindow | null {
   return (p.windows ?? []).reduce<UsageWindow | null>(
-    (worst, w) => (worst === null || w.used_percent > worst.used_percent ? w : worst),
+    (worst, w) => (w.kind === 'model' && (worst === null || w.used_percent > worst.used_percent) ? w : worst),
     null,
   );
 }
@@ -178,10 +227,10 @@ export function barColor(pct: number): string {
 
 /** Neutral under 50%, then yellow → orange → red as it approaches 100%. */
 export function pctTextColor(pct: number): string {
-  if (pct < 50) return 'rgba(255, 255, 255, 0.92)';
+  if (pct < 50) return 'var(--text)';
   const t = Math.min(1, (pct - 50) / 50);
   const hue = 50 - 50 * t; // 50° (yellow) → 0° (red)
-  return `hsl(${hue}, 90%, 62%)`;
+  return `hsl(${hue}, 90%, 74%)`;
 }
 
 export const AUTH_MESSAGES: Record<string, string> = {
@@ -195,11 +244,13 @@ export const AUTH_MESSAGES: Record<string, string> = {
 
 // ── Controls ─────────────────────────────────────────────────────────
 
-export function Toggle({ value, onChange, disabled }: { value: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+export function Toggle({ value, onChange, disabled, label }: { value: boolean; onChange: (v: boolean) => void; disabled?: boolean; label: string }) {
   return (
     <button
       className={`toggle ${value ? 'on' : ''} ${disabled ? 'disabled' : ''}`}
-      onClick={() => !disabled && onChange(!value)}
+      onClick={() => onChange(!value)}
+      disabled={disabled}
+      aria-label={label}
       aria-pressed={value}
     >
       <span className="toggle-knob" />
@@ -207,11 +258,12 @@ export function Toggle({ value, onChange, disabled }: { value: boolean; onChange
   );
 }
 
-export function Select({ value, onChange, children, disabled }: { value: string; onChange: (v: string) => void; children: React.ReactNode; disabled?: boolean }) {
+export function Select({ value, onChange, children, disabled, label }: { value: string; onChange: (v: string) => void; children: React.ReactNode; disabled?: boolean; label: string }) {
   return (
     <select
       className={`native-select ${disabled ? 'disabled' : ''}`}
       value={value}
+      aria-label={label}
       disabled={disabled}
       onChange={e => onChange(e.target.value)}
     >
@@ -266,6 +318,7 @@ export function ApiKeyRow({ provider, onSaved }: { provider: string; onSaved: ()
           <input
             className="key-input"
             type="password"
+            aria-label="API key"
             placeholder="Paste API key"
             value={value}
             spellCheck={false}

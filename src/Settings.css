@@ -1,12 +1,14 @@
+/* Hallmark · component: compact preferences · genre: modern-minimal · theme: native macOS dark */
 /* Settings window. The popover is transparent and vibrant; this is an ordinary
    opaque window, so it sets its own background rather than inheriting App.css. */
 
 .settings-window {
+  --settings-background: #1e1e1e;
   position: fixed;
   inset: 0;
   display: grid;
   grid-template-columns: 168px 1fr;
-  background: #1e1e1e;
+  background: var(--settings-background);
   color: var(--text);
   font: 13px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
 }
@@ -37,11 +39,12 @@
   transition: background 130ms ease, color 130ms ease;
 }
 .nav-item:hover { background: rgba(255, 255, 255, 0.06); color: var(--text); }
-.nav-item.active { background: var(--blue); color: #fff; font-weight: 500; }
+.nav-item.active { background: color-mix(in srgb, var(--blue) 50%, var(--settings-background)); color: var(--text); font-weight: 500; }
 .nav-item svg { flex: none; opacity: 0.9; }
 
 .settings-pane {
-  padding: 18px 22px 24px;
+  min-width: 0;
+  padding: 12px 20px;
   overflow-y: auto;
 }
 .settings-pane::-webkit-scrollbar { width: 9px; }
@@ -60,27 +63,29 @@
   color: var(--text);
 }
 
-.pane-intro {
-  margin: 0 0 16px;
-  font-size: 12px;
+.general-settings { display: grid; gap: 4px; }
+.general-settings > .pane-title { margin: 0 0 4px; }
+.preference-section + .preference-section { border-top: 1px solid var(--separator); }
+.preference-section h3 {
+  padding: 8px 0 4px;
   color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
 }
-
-.group {
-  margin-bottom: 18px;
-  border: 1px solid var(--separator);
-  border-radius: 8px;
-  overflow: hidden;
+.preference-section .row { min-height: 32px; padding: 4px 0; gap: 8px; }
+.preference-section .native-select {
+  flex: none;
+  width: min(224px, 62%);
+  height: 24px;
+  text-overflow: ellipsis;
 }
+.preference-section .cmd-copy { min-height: 24px; }
+.preferences-footer { padding-top: 8px; border-top: 1px solid var(--separator); }
 
-.group-label {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--text-3);
-  padding: 8px 12px;
-  background: rgba(255, 255, 255, 0.03);
-  border-bottom: 1px solid var(--separator-2);
+@media (max-width: 480px) {
+  .settings-window { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .settings-nav { flex-direction: row; padding: 8px 12px; border-right: 0; border-bottom: 1px solid var(--separator); }
+  .settings-pane { padding: 12px; }
 }
 
 /* Stacked label plus explanatory line, so a row can teach without a tooltip. */
@@ -89,15 +94,48 @@
 .row-state { font-size: 11px; color: var(--text-3); }
 .row-state.ok { color: var(--green); }
 
-.provider-group .row { align-items: center; }
+.update-details { padding: 0 0 12px; }
+.update-details .row-hint { margin: 6px 0 0; }
+.update-details .cmd { overflow-wrap: anywhere; }
+.cmd-copy:disabled { opacity: 0.7; cursor: default; }
 
-/* Everything needed to finish setup, indented under the provider it belongs to. */
-.provider-setup {
-  padding: 0 12px 11px 40px;
-  border-top: 1px solid var(--separator-2);
-  padding-top: 10px;
-  margin-top: 2px;
+.providers-settings { --provider-indent: 28px; }
+.providers-settings > .pane-title { margin-bottom: 8px; }
+.provider-group + .provider-group { border-top: 1px solid var(--separator); }
+.provider-group .row { min-height: 44px; padding: 4px 0; gap: 8px; }
+.provider-group .row-icon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  background: color-mix(in srgb, var(--provider-tint) 45%, var(--settings-background));
 }
+.provider-group .row-label, .provider-group .row-state { overflow-wrap: anywhere; }
+.provider-disclosure {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  gap: 8px;
+  min-height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  font: inherit;
+  font-size: 11px;
+  color: var(--text-2);
+  background: var(--surface-hi);
+  cursor: pointer;
+}
+.provider-disclosure:enabled:hover { color: var(--text); }
+.provider-disclosure:enabled:active { background: var(--track); }
+.provider-disclosure:disabled { opacity: 0.55; cursor: not-allowed; }
+.provider-setup { padding: 0 0 12px var(--provider-indent); }
+.provider-setup .cmd-chip { flex-wrap: wrap; margin-top: 8px; }
+.provider-setup .cmd { min-width: 0; overflow-wrap: anywhere; }
+.provider-setup .key-row { padding: 8px 0 0; border: 0; }
+.provider-setup .link-row { margin-top: 8px; gap: 8px; }
+.provider-setup .ext-link { min-height: 24px; color: var(--focus-ring); white-space: nowrap; }
+.provider-setup .ext-link + .ext-link { margin-left: 0; }
 .provider-help {
   font-size: 11.5px;
   color: var(--text-2);

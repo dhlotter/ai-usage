@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type CSSProperties } from 'react';
+import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { isEnabled as isAutostartEnabled, enable as enableAutostart, disable as disableAutostart } from '@tauri-apps/plugin-autostart';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import {
   ALERT_OPTIONS, ApiKeyRow, AUTH_MESSAGES, PROVIDERS, PROVIDER_SETUP, PROVIDER_META,
-  ProvidersResponse, REFRESH_OPTIONS, Select, Settings as SettingsShape, Toggle,
-  loadSettings, saveSettings, useSettingsSync,
+  ProvidersResponse, REFRESH_OPTIONS, Select, Settings as SettingsShape, Toggle, TRAY_MODES,
+  loadSettings, saveSettings, selectTrayProvider, useSettingsSync, worstWindow,
 } from './shared';
 // App.css owns the palette and the shared controls (toggle, select, key row);
 // Settings.css only adds this window's layout.
@@ -30,10 +31,12 @@ export default function SettingsWindow() {
     });
   }, []);
 
+  const antigravityEnabled = settings.enabled.antigravity;
   const refresh = useCallback(async () => {
-    try { setData(await invoke<ProvidersResponse>('get_providers', { enabled: [] })); }
+    const enabled = PROVIDERS.filter(p => p.id !== 'antigravity' || antigravityEnabled).map(p => p.id);
+    try { setData(await invoke<ProvidersResponse>('get_providers', { enabled })); }
     catch (e) { console.error(e); }
-  }, []);
+  }, [antigravityEnabled]);
 
   // Kept live while open: fetched only on mount, a transient error caught at
   // that moment would sit here looking permanent.
@@ -46,24 +49,28 @@ export default function SettingsWindow() {
   return (
     <div className="settings-window">
       <nav className="settings-nav">
-        <button className={`nav-item ${section === 'general' ? 'active' : ''}`} onClick={() => setSection('general')}>
+        <button className={`nav-item ${section === 'general' ? 'active' : ''}`} aria-pressed={section === 'general'} onClick={() => setSection('general')}>
           <IconSliders /> General
         </button>
-        <button className={`nav-item ${section === 'providers' ? 'active' : ''}`} onClick={() => setSection('providers')}>
+        <button className={`nav-item ${section === 'providers' ? 'active' : ''}`} aria-pressed={section === 'providers'} onClick={() => setSection('providers')}>
           <IconStack /> Providers
         </button>
       </nav>
 
       <main className="settings-pane">
         {section === 'general'
-          ? <General settings={settings} update={update} />
+          ? <General settings={settings} update={update} data={data} />
           : <Providers settings={settings} update={update} data={data} refresh={refresh} />}
       </main>
     </div>
   );
 }
 
-function General({ settings, update }: { settings: SettingsShape; update: (p: Partial<SettingsShape>) => void }) {
+function General({ settings, update, data }: {
+  settings: SettingsShape;
+  update: (p: Partial<SettingsShape>) => void;
+  data: ProvidersResponse | null;
+}) {
   const [autostart, setAutostart] = useState(false);
 
   useEffect(() => { isAutostartEnabled().then(setAutostart).catch(() => {}); }, []);
@@ -76,27 +83,55 @@ function General({ settings, update }: { settings: SettingsShape; update: (p: Pa
   };
 
   const enabledProviders = PROVIDERS.filter(p => settings.enabled[p.id]);
+  const providerId = enabledProviders.some(p => p.id === settings.trayProvider) ? settings.trayProvider : null;
+  const provider = data?.providers.find(p => p.id === providerId && p.auth_state === 'ok');
+  const separator = settings.trayMetric.indexOf(':');
+  const mode = settings.trayMetric.slice(0, separator);
+  const chosenWindow = settings.trayMetric.slice(separator + 1);
+  const windows = [...new Set(provider?.windows.map(w => w.label) ?? [])];
+  const missingWindow = chosenWindow && !windows.includes(chosenWindow);
+  const selectedWindow = chosenWindow ? provider?.windows.find(w => w.label === chosenWindow) : provider && worstWindow(provider);
+  const resetUnavailable = mode === 'reset' && selectedWindow?.resets_at_unix === 0;
 
   return (
-    <>
+    <div className="general-settings">
       <h2 className="pane-title">General</h2>
 
-      <section className="group">
-        <div className="group-label">Startup</div>
+      <section className="preference-section" aria-labelledby="menu-bar-heading">
+        <h3 id="menu-bar-heading">Menu bar</h3>
         <div className="row">
-          <span className="row-label">Start at login</span>
-          <Toggle value={autostart} onChange={toggleAutostart} />
+          <span className="row-label">Provider</span>
+          <Select label="Menu bar provider" value={providerId ?? ''}
+            onChange={v => update(selectTrayProvider(settings, v || null))}>
+            <option value="">Icon only</option>
+            {enabledProviders.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </Select>
+        </div>
+        <div className="row">
+          <div className="row-text">
+            <span className="row-label">Show</span>
+            {missingWindow && providerId && <span className="row-hint">Selected quota is unavailable.</span>}
+            {resetUnavailable && <span className="row-hint">No reset time reported.</span>}
+          </div>
+          <Select label="Menu bar metric" value={providerId ? settings.trayMetric : ''}
+            disabled={!providerId} onChange={trayMetric => update({ trayMetric })}>
+            {!providerId ? <option value="">No value</option> : TRAY_MODES.map(m => (
+              <optgroup key={m.id} label={m.label}>
+                <option value={`${m.id}:`}>Closest model limit / {m.suffix}</option>
+                {windows.map(w => <option key={w} value={`${m.id}:${w}`}>{w} / {m.suffix}</option>)}
+                {missingWindow && mode === m.id && <option value={settings.trayMetric}>{chosenWindow} / {m.suffix}</option>}
+              </optgroup>
+            ))}
+          </Select>
         </div>
       </section>
 
-      <section className="group">
-        <div className="group-label">Display</div>
+      <section className="preference-section" aria-labelledby="usage-display-heading">
+        <h3 id="usage-display-heading">Usage display</h3>
         <div className="row">
-          <div className="row-text">
-            <span className="row-label">Show limits as</span>
-            <span className="row-hint">Bars fill up as you spend, or drain as you run out.</span>
-          </div>
+          <span className="row-label">Popover shows</span>
           <Select
+            label="Popover shows"
             value={settings.showRemaining ? 'remaining' : 'used'}
             onChange={v => update({ showRemaining: v === 'remaining' })}
           >
@@ -104,34 +139,14 @@ function General({ settings, update }: { settings: SettingsShape; update: (p: Pa
             <option value="remaining">Remaining</option>
           </Select>
         </div>
-      </section>
-
-      <section className="group">
-        <div className="group-label">Menu bar</div>
         <div className="row">
-          <div className="row-text">
-            <span className="row-label">Show countdown for</span>
-            <span className="row-hint">The icon always shows every provider on hover.</span>
-          </div>
-          <Select
-            value={settings.trayProvider ?? ''}
-            onChange={v => update({ trayProvider: v || null })}
-          >
-            <option value="">Icon only</option>
-            {enabledProviders.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </Select>
-        </div>
-      </section>
-
-      <section className="group">
-        <div className="group-label">Notifications</div>
-        <div className="row">
-          <span className="row-label">Alert when a limit runs low</span>
-          <Toggle value={settings.notificationsEnabled} onChange={v => update({ notificationsEnabled: v })} />
+          <span className="row-label">Low quota alert</span>
+          <Toggle label="Low quota alert" value={settings.notificationsEnabled} onChange={v => update({ notificationsEnabled: v })} />
         </div>
         <div className="row">
           <span className="row-label">Alert at</span>
           <Select
+            label="Alert at"
             value={String(settings.alertPct)}
             onChange={v => update({ alertPct: parseInt(v) })}
             disabled={!settings.notificationsEnabled}
@@ -143,19 +158,70 @@ function General({ settings, update }: { settings: SettingsShape; update: (p: Pa
             ))}
           </Select>
         </div>
-      </section>
-
-      <section className="group">
-        <div className="group-label">Refresh</div>
         <div className="row">
-          <span className="row-label">Check every</span>
-          <Select value={String(settings.refreshSecs)} onChange={v => update({ refreshSecs: parseInt(v) })}>
+          <span className="row-label">Refresh every</span>
+          <Select label="Refresh every" value={String(settings.refreshSecs)} onChange={v => update({ refreshSecs: parseInt(v) })}>
             {REFRESH_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
           </Select>
         </div>
       </section>
 
-      <button className="quit-btn" onClick={() => invoke('quit_app').catch(() => {})}>Quit AI Usage</button>
+      <section className="preference-section" aria-labelledby="app-heading">
+        <h3 id="app-heading">App</h3>
+        <div className="row">
+          <span className="row-label">Start at login</span>
+          <Toggle label="Start at login" value={autostart} onChange={toggleAutostart} />
+        </div>
+        <Updates />
+      </section>
+      <div className="preferences-footer">
+        <button className="quit-btn" onClick={() => invoke('quit_app').catch(() => {})}>Quit AI Usage</button>
+      </div>
+    </div>
+  );
+}
+
+type AvailableUpdate = { version: string; release_url: string };
+
+function Updates() {
+  const [version, setVersion] = useState<string | null>(null);
+  const [status, setStatus] = useState('');
+  const [checking, setChecking] = useState(false);
+  const [available, setAvailable] = useState<AvailableUpdate | null>(null);
+
+  useEffect(() => { getVersion().then(setVersion).catch(() => {}); }, []);
+
+  const check = async () => {
+    setChecking(true);
+    setAvailable(null);
+    setStatus('Checking GitHub…');
+    try {
+      const update = await invoke<AvailableUpdate | null>('check_for_updates');
+      setAvailable(update);
+      setStatus(update ? `AI Usage ${update.version} is available.` : 'You’re up to date.');
+    } catch {
+      setStatus('Could not check for updates. Try again in a moment.');
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="row">
+        <div className="row-text">
+          <span className="row-label">{version ? `Installed version ${version}` : 'Installed version unavailable'}</span>
+          <span className="row-hint" role="status">{status}</span>
+        </div>
+        <button type="button" className="cmd-copy" disabled={checking} onClick={check}>Check for Updates</button>
+      </div>
+      {available && (
+        <div className="update-details">
+          <ExternalLink label="Release notes and download" url={available.release_url} />
+          <p className="row-hint">Quit AI Usage before updating. If you installed outside Applications, reuse your --app-dir option. If npm is still on an older version, use the release download.</p>
+          <CommandChip hint="" command="npx --prefer-online @dhlotter/ai-usage@latest install" />
+        </div>
+      )}
     </>
   );
 }
@@ -166,41 +232,53 @@ function Providers({ settings, update, data, refresh }: {
   data: ProvidersResponse | null;
   refresh: () => void;
 }) {
+  const [openProvider, setOpenProvider] = useState<string | null>(null);
   const byId = new Map((data?.providers ?? []).map(p => [p.id as string, p]));
 
   return (
-    <>
-      <h2 className="pane-title">Providers</h2>
-      <p className="pane-intro">
-        Each provider is read a different way, depending on what its vendor allows.
-      </p>
+    <section className="providers-settings" aria-labelledby="providers-heading">
+      <h2 className="pane-title" id="providers-heading">Providers</h2>
 
       {PROVIDERS.map(({ id, name }) => {
         const p = byId.get(id);
         const on = settings.enabled[id] ?? false;
         const connected = p?.auth_state === 'ok';
         const setup = PROVIDER_SETUP[id];
+        const expanded = on && openProvider === id;
+        const panelId = `provider-setup-${id}`;
 
         return (
-          <section className="group provider-group" key={id}>
+          <div className="provider-group" key={id}>
             <div className="row">
-              <span className="row-icon" style={{ background: PROVIDER_META[id].tint }}>{PROVIDER_META[id].icon}</span>
+              <span className="row-icon" aria-hidden="true" style={{ '--provider-tint': PROVIDER_META[id].tint } as CSSProperties}>{PROVIDER_META[id].icon}</span>
               <div className="row-text">
                 <span className="row-label">{name}</span>
-                <span className={`row-state ${connected ? 'ok' : ''}`}>
-                  {!p ? 'Checking…' : connected
+                <span className={`row-state ${on && connected ? 'ok' : ''}`}>
+                  {!on ? (id === 'antigravity' ? 'Off' : 'Hidden') : !p ? 'Checking…' : connected
                     ? `Connected${p.plan_type ? ` · ${p.plan_type}` : ''}`
                     : (AUTH_MESSAGES[p.auth_state] ?? p.auth_state)}
                 </span>
               </div>
+              <button type="button" className="provider-disclosure" aria-label={`${name} setup`}
+                aria-expanded={expanded} aria-controls={panelId} disabled={!on}
+                onClick={() => setOpenProvider(expanded ? null : id)}>
+                Setup
+                <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+                  <path d={expanded ? 'M2 8l4-4 4 4' : 'M2 4l4 4 4-4'} />
+                </svg>
+              </button>
               <Toggle
+                label={name}
                 value={on}
-                onChange={v => update({ enabled: { ...settings.enabled, [id]: v } })}
+                onChange={v => {
+                  if (!v && openProvider === id) setOpenProvider(null);
+                  update({ enabled: { ...settings.enabled, [id]: v } });
+                }}
               />
             </div>
 
-            {on && (
-              <div className="provider-setup">
+            <div className="provider-setup" id={panelId} hidden={!expanded}>
+              {expanded && <>
                 <p className="provider-help">{setup.how}</p>
 
                 {/* The sign-in command only matters while it is not connected. */}
@@ -211,12 +289,12 @@ function Providers({ settings, update, data, refresh }: {
                 <div className="link-row">
                   {setup.links.map(l => <ExternalLink key={l.url} {...l} />)}
                 </div>
-              </div>
-            )}
-          </section>
+              </>}
+            </div>
+          </div>
         );
       })}
-    </>
+    </section>
   );
 }
 
@@ -248,7 +326,7 @@ function ExternalLink({ label, url }: { label: string; url: string }) {
   );
 }
 
-function CommandChip({ command }: { command: string }) {
+function CommandChip({ command, hint = 'Run once to sign in' }: { command: string; hint?: string }) {
   const [copied, setCopied] = useState(false);
 
   const copy = async () => {
@@ -261,7 +339,7 @@ function CommandChip({ command }: { command: string }) {
 
   return (
     <div className="cmd-chip">
-      <span className="cmd-hint">Run once to sign in</span>
+      {hint && <span className="cmd-hint">{hint}</span>}
       <code className="cmd">{command}</code>
       <button className="cmd-copy" onClick={copy}>{copied ? 'Copied' : 'Copy'}</button>
     </div>
