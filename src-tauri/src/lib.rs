@@ -91,7 +91,7 @@ pub fn run() {
                     effects: vec![WindowEffect::Popover],
                     state: Some(WindowEffectState::Active),
                     radius: Some(12.0),
-                    color: None,
+                    ..Default::default()
                 });
             }
 
