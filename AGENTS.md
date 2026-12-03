@@ -47,8 +47,11 @@ string**, not a separate file or field. `install.sh` finds it with a regex
 over the notes text. Match the existing format
 (`` `sha256  <hash>` ``) or the installer silently stops verifying.
 
-`install.sh` always fetches whatever GitHub calls "latest", so publishing the
-release is the entire "make it live" step. Nothing else to do after step 4.
+For npm installs, also bump the package version in `scripts/npm-installer/package.json`
+and pin the app version and matching DMG checksum in `scripts/npm-installer/cli.mjs`.
+Test a fresh install, an upgrade from the previous app and a repeat install. Stage
+the npm package for approval and verify `@latest` delivers the intended app after
+approval. Publishing to GitHub alone does not update the npm installer.
 
 ## Signing
 

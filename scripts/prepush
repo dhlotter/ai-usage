@@ -4,4 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 npx tsc --noEmit
+node --test scripts/test-usage.mjs
+npm --prefix scripts/npm-installer test
 (cd src-tauri && cargo test)

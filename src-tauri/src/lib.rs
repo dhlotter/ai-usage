@@ -1,4 +1,5 @@
 mod providers;
+mod updates;
 
 use tauri::{
     menu::{MenuBuilder, MenuItem, PredefinedMenuItem},
@@ -71,6 +72,7 @@ pub fn run() {
             providers::has_provider_key,
             providers::set_provider_key,
             providers::clear_provider_key,
+            updates::check_for_updates,
             update_tray,
             quit_app,
             open_settings,

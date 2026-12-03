@@ -1,21 +1,27 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { getVersion } from '@tauri-apps/api/app';
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
 import {
   AUTH_MESSAGES, DANGER_RGB, NEUTRAL_RGB, PROVIDER_META, ProviderUsage, ProvidersResponse, Settings,
-  barColor, displayPct, fmtCountdown, loadSettings, pctTextColor, useSettingsSync, worstWindow,
+  barColor, displayPct, fmtCountdown, loadSettings, pctTextColor, refreshAge, trayDisplay, useSettingsSync, worstWindow,
 } from './shared';
 import './App.css';
 
 export default function App() {
   const [data, setData] = useState<ProvidersResponse | null>(null);
   const [settings, setSettings] = useState<Settings>(loadSettings);
+  const [version, setVersion] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [, tick] = useState(0);
   const notifiedRef = useRef<Set<string>>(new Set());
   const rootRef = useRef<HTMLDivElement>(null);
   const liveLandedRef = useRef(false);
+  const requestId = useRef(0);
+  const manualRefresh = useRef(false);
 
   useSettingsSync(setSettings);
+  useEffect(() => { getVersion().then(setVersion).catch(() => {}); }, []);
 
   useEffect(() => {
     const t = setInterval(() => tick(n => n + 1), 1000);
@@ -40,13 +46,17 @@ export default function App() {
       ro.observe(rootRef.current);
     }
     return () => { ro?.disconnect(); cancelAnimationFrame(raf); };
-  });
+  }, []);
 
   const refresh = useCallback(async (force = false) => {
+    if (!force && manualRefresh.current) return;
+    const id = ++requestId.current;
     const enabled = Object.entries(settings.enabled).filter(([, v]) => v).map(([k]) => k);
     try {
       const cmd = force ? 'force_refresh_providers' : 'get_providers';
-      setData(await invoke<ProvidersResponse>(cmd, { enabled }));
+      const response = await invoke<ProvidersResponse>(cmd, { enabled });
+      if (id !== requestId.current) return;
+      setData(response);
       liveLandedRef.current = true;
     }
     catch (e) { console.error(e); }
@@ -56,7 +66,16 @@ export default function App() {
   // after opening Antigravity while an earlier miss is still in its backoff
   // window). The periodic timer stays on the plain path so it never hammers
   // a provider that's genuinely down.
-  const hardRefresh = useCallback(() => refresh(true), [refresh]);
+  const hardRefresh = async () => {
+    if (manualRefresh.current) return;
+    manualRefresh.current = true;
+    setRefreshing(true);
+    try { await refresh(true); }
+    finally {
+      manualRefresh.current = false;
+      setRefreshing(false);
+    }
+  };
 
   // Fill the popover from the Rust-side cache until the live fetch lands.
   //
@@ -95,33 +114,24 @@ export default function App() {
   const nowSec = Math.floor(Date.now() / 1000);
 
   // Tray provider — explicitly chosen by user; null = icon only
-  const trayProv = settings.trayProvider
-    ? data?.providers.find(p => p.id === settings.trayProvider && p.auth_state === 'ok')
-    : null;
-
-  // Update tray — title shows the chosen countdown, tooltip always lists every enabled provider's %
-  useEffect(() => {
-    const tooltip = (data?.providers ?? [])
+  const trayProv = data?.providers.find(p => p.id === settings.trayProvider && settings.enabled[p.id]);
+  const metric = trayDisplay(trayProv, settings.trayMetric, nowSec);
+  const trayText = trayProv && metric ? `${trayProv.short_label} ${metric.text}` : '';
+  const summary = (data?.providers ?? [])
       .filter(p => settings.enabled[p.id] && p.auth_state === 'ok')
       .map(p => ({ p, w: worstWindow(p) }))
       .filter(({ w }) => w !== null)
       .map(({ p, w }) => `${p.short_label} ${Math.round(displayPct(w!.used_percent, settings.showRemaining))}%${settings.showRemaining ? ' left' : ''}`)
       .join(' · ') || 'AI Usage';
+  const tooltip = trayProv && metric ? `${trayProv.display_name} · ${metric.detail}\n${summary}` : summary;
+  useEffect(() => {
+    invoke('update_tray', { text: trayText, tooltip }).catch(() => {});
+  }, [trayText, tooltip]);
 
-    // The countdown follows the same window as the headline: whichever is
-    // closest to its limit, not always the five-hour one.
-    const trayWindow = trayProv ? worstWindow(trayProv) : null;
-    if (!trayWindow) {
-      invoke('update_tray', { text: '', tooltip }).catch(() => {});
-    } else {
-      const secsRemaining = trayWindow.resets_at_unix - nowSec;
-      invoke('update_tray', { text: fmtCountdown(secsRemaining), tooltip }).catch(() => {});
-    }
-
-    // Notifications
+  useEffect(() => {
     if (settings.notificationsEnabled) {
       for (const p of data?.providers ?? []) {
-        if (p.auth_state !== 'ok') continue;
+        if (!settings.enabled[p.id] || p.auth_state !== 'ok') continue;
         const w = worstWindow(p);
         if (!w) continue;
         // Keyed on the window's own reset so a fresh window can alert again.
@@ -140,16 +150,25 @@ export default function App() {
         }
       }
     }
-  });
+  }, [data, settings]);
 
   const visibleProviders = (data?.providers ?? []).filter(p => settings.enabled[p.id]);
+  const updatedAt = data?.updated_at_unix ? new Date(data.updated_at_unix * 1000) : null;
 
   return (
     <div className="app" ref={rootRef}>
       <div className="titlebar">
-        <span className="titlebar-title">AI Usage</span>
+        <div className="titlebar-name">
+          <span className="titlebar-title">AI Usage</span>
+          {version && <span className="titlebar-meta">v{version}</span>}
+        </div>
         <div className="titlebar-right">
-          <button className="icon-btn" onClick={hardRefresh} title="Refresh" aria-label="Refresh"><IconRefresh /></button>
+          {updatedAt && data?.updated_at_unix && (
+            <time className="titlebar-meta" dateTime={updatedAt.toISOString()} title={`Newest quota reading: ${updatedAt.toLocaleString()}`}>
+              {refreshAge(data.updated_at_unix, nowSec)}
+            </time>
+          )}
+          <button className="icon-btn" onClick={hardRefresh} disabled={refreshing} title={refreshing ? 'Refreshing usage' : 'Refresh'} aria-label={refreshing ? 'Refreshing usage' : 'Refresh'}><IconRefresh /></button>
           <button className="icon-btn" onClick={() => invoke('open_settings').catch(() => {})} title="Settings" aria-label="Settings"><IconGear /></button>
         </div>
       </div>
@@ -164,9 +183,6 @@ export default function App() {
         ))}
       </div>
 
-      <div className="footer">
-        <span>{data ? `Updated ${data.last_updated}` : 'Loading…'}</span>
-      </div>
     </div>
   );
 }

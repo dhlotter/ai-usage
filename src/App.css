@@ -60,7 +60,11 @@ html:has(.app) { background: var(--popover-backdrop) !important; }
   font-weight: 700;
   letter-spacing: -0.01em;
 }
-.titlebar-right { display: flex; gap: 2px; -webkit-app-region: no-drag; }
+.titlebar-name { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+.titlebar-meta { color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.titlebar-right { display: flex; align-items: center; gap: 2px; -webkit-app-region: no-drag; }
+.titlebar-right time { margin-right: 4px; }
+.icon-btn:disabled { opacity: 0.6; cursor: default; }
 
 .icon-btn {
   background: transparent;
@@ -215,15 +219,6 @@ html:has(.app) { background: var(--popover-backdrop) !important; }
   font-variant-numeric: tabular-nums;
 }
 
-/* ── Footer ─────────────────────────────────────────────────────── */
-.footer {
-  padding: 8px 16px 10px;
-  font-size: 10px;
-  color: var(--text-3);
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
-
 /* ── Settings ───────────────────────────────────────────────────── */
 .section {
   margin: 12px 14px 4px;
@@ -330,6 +325,10 @@ html:has(.app) { background: var(--popover-backdrop) !important; }
   transition: transform 0.18s;
 }
 .toggle.on .toggle-knob { transform: translateX(13px); }
+
+@media (prefers-reduced-motion: reduce) {
+  .toggle, .toggle-knob { transition: none; }
+}
 
 /* ── Native select ──────────────────────────────────────────────── */
 .native-select {

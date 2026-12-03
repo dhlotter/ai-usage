@@ -19,11 +19,13 @@ dependencies = [
 
 [[package]]
 name = "ai-usage"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
  "glob",
+ "libc",
+ "semver",
  "serde",
  "serde_json",
  "tauri",
@@ -31,6 +33,7 @@ dependencies = [
  "tauri-plugin-autostart",
  "tauri-plugin-notification",
  "tauri-plugin-opener",
+ "tempfile",
  "ureq",
 ]
 

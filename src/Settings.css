@@ -1,3 +1,4 @@
+/* Hallmark · component: compact preferences · genre: modern-minimal · theme: native macOS dark */
 /* Settings window. The popover is transparent and vibrant; this is an ordinary
    opaque window, so it sets its own background rather than inheriting App.css. */
 
@@ -37,11 +38,12 @@
   transition: background 130ms ease, color 130ms ease;
 }
 .nav-item:hover { background: rgba(255, 255, 255, 0.06); color: var(--text); }
-.nav-item.active { background: var(--blue); color: #fff; font-weight: 500; }
+.nav-item.active { background: color-mix(in srgb, var(--blue) 50%, #1e1e1e); color: var(--text); font-weight: 500; }
 .nav-item svg { flex: none; opacity: 0.9; }
 
 .settings-pane {
-  padding: 18px 22px 24px;
+  min-width: 0;
+  padding: 12px 20px;
   overflow-y: auto;
 }
 .settings-pane::-webkit-scrollbar { width: 9px; }
@@ -66,6 +68,26 @@
   color: var(--text-2);
 }
 
+.general-settings { display: grid; gap: 4px; }
+.general-settings > .pane-title { margin: 0 0 4px; }
+.preference-section + .preference-section { border-top: 1px solid var(--separator); }
+.preference-section h3 {
+  padding: 8px 0 4px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+.preference-section .row { min-height: 32px; padding: 4px 0; gap: 8px; }
+.preference-section .native-select { max-width: 68%; min-height: 24px; }
+.preference-section .cmd-copy { min-height: 24px; }
+.preferences-footer { padding-top: 8px; border-top: 1px solid var(--separator); }
+
+@media (max-width: 480px) {
+  .settings-window { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .settings-nav { flex-direction: row; padding: 8px 12px; border-right: 0; border-bottom: 1px solid var(--separator); }
+  .settings-pane { padding: 12px; }
+}
+
 .group {
   margin-bottom: 18px;
   border: 1px solid var(--separator);
@@ -88,6 +110,11 @@
 .row-hint { font-size: 11px; color: var(--text-3); }
 .row-state { font-size: 11px; color: var(--text-3); }
 .row-state.ok { color: var(--green); }
+
+.update-details { padding: 0 0 12px; }
+.update-details .row-hint { margin: 6px 0 0; }
+.update-details .cmd { overflow-wrap: anywhere; }
+.cmd-copy:disabled { opacity: 0.7; cursor: default; }
 
 .provider-group .row { align-items: center; }
 
