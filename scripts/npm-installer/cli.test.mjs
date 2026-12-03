@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { appVersion, downloadVerified, replaceApp } from './cli.mjs';
+import { appVersion, downloadVerified, moveIntoPlace, replaceApp } from './cli.mjs';
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
 const requiresMac = { skip: process.platform !== 'darwin' || process.getuid() === 0 };
@@ -103,4 +103,26 @@ test('a successful replacement swaps bundles rather than creating a recovery bac
   assert.equal(await readFile(next.plist, 'utf8'), old.original);
   assert.equal((await lstat(destination)).ino, stagedInfo.ino);
   assert.equal((await lstat(staged)).ino, installed.info.ino);
+});
+
+test('the native swap refuses a destination that changed since validation', requiresMac, async t => {
+  const old = await appFixture(t, '0.2.6');
+  const newer = await appFixture(t, '0.3.0');
+  const next = await appFixture(t, appVersion);
+  await assert.rejects(moveIntoPlace(join(next.dir, 'AI Usage.app'), join(newer.dir, 'AI Usage.app'),
+    await lstat(join(old.dir, 'AI Usage.app'))), /installed app changed/);
+  assert.equal(await readFile(newer.plist, 'utf8'), newer.original);
+  assert.equal(await readFile(next.plist, 'utf8'), next.original);
+});
+
+test('fresh placement refuses to replace an existing bundle', requiresMac, async t => {
+  const incoming = await appFixture(t, appVersion);
+  const existing = await appFixture(t, '0.3.0');
+  const source = join(incoming.dir, 'AI Usage.app');
+  const destination = join(existing.dir, 'AI Usage.app');
+  await assert.rejects(moveIntoPlace(source, destination), /Could not place/);
+  assert.equal(await readFile(existing.plist, 'utf8'), existing.original);
+  const fresh = join(existing.dir, 'Fresh.app');
+  await moveIntoPlace(source, fresh);
+  assert.equal(await readFile(join(fresh, 'Contents', 'Info.plist'), 'utf8'), incoming.original);
 });

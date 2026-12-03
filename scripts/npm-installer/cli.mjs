@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -72,19 +72,42 @@ async function requireClosedApp() {
 }
 
 const renameOnMac = `
+  ObjC.import('Foundation');
+  ObjC.bindFunction('open', ['int', ['char *', 'int']]);
+  ObjC.bindFunction('flock', ['int', ['int', 'int']]);
+  ObjC.bindFunction('close', ['int', ['int']]);
   ObjC.bindFunction('renamex_np', ['int', ['char *', 'char *', 'unsigned int']]);
   function run(args) {
-    if ($.renamex_np(args[0], args[1], Number(args[2])) !== 0) throw Error('Atomic rename failed');
+    const [source, destination, directory, expectedDevice, expectedInode] = args;
+    const fd = $.open(directory, 0);
+    if (fd < 0) throw Error('Could not open the install directory');
+    try {
+      // LOCK_EX | LOCK_NB. The kernel releases the lock even if this process is interrupted.
+      if ($.flock(fd, 6) !== 0) throw Error('Could not lock the install directory');
+      if (expectedInode) {
+        const info = $.NSFileManager.defaultManager.attributesOfItemAtPathError(destination, null);
+        const field = key => ObjC.unwrap(info.objectForKey(key).stringValue);
+        if (!info || field($.NSFileSystemNumber) !== expectedDevice || field($.NSFileSystemFileNumber) !== expectedInode) {
+          throw Error('The installed app changed during the download');
+        }
+      }
+      // RENAME_SWAP for an update; RENAME_EXCL for a fresh install.
+      if ($.renamex_np(source, destination, expectedInode ? 2 : 4) !== 0) throw Error('Atomic rename failed');
+    } finally {
+      $.close(fd);
+    }
   }
 `;
 
-async function moveIntoPlace(source, destination, replace = false) {
-  // RENAME_SWAP exchanges both bundles in one operation. RENAME_EXCL refuses an existing destination.
-  const flag = replace ? '2' : '4';
+export async function moveIntoPlace(source, destination, expected) {
   try {
-    await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', renameOnMac, '--', source, destination, flag]);
+    await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', renameOnMac, '--', source, destination,
+      dirname(destination), String(expected?.dev ?? ''), String(expected?.ino ?? '')]);
   } catch (error) {
-    throw new Error(`Could not place the app at ${destination}. Check permissions and use a folder on a local APFS volume.`, { cause: error });
+    const reason = /installed app changed/.test(error.stderr ?? '') ? 'The installed app changed. Run the installer again.'
+      : /Could not lock/.test(error.stderr ?? '') ? 'The install folder is busy or could not be locked. Try again.'
+      : 'Check permissions and use a folder on a local APFS volume.';
+    throw new Error(`Could not place the app at ${destination}. ${reason}`, { cause: error });
   }
 }
 
@@ -97,7 +120,10 @@ export async function replaceApp(staged, destination, installed) {
   if (!isSameBundle(await readBundle(destination), installed)) {
     throw new Error('The installed app changed during the download. Run this command again.');
   }
-  await moveIntoPlace(staged, destination, true);
+  await moveIntoPlace(staged, destination, installed.info);
+  if (!isSameBundle(await readBundle(staged).catch(() => null), installed)) {
+    throw new Error(`The installer displaced an unexpected app. It was preserved at ${staged}.`);
+  }
 }
 
 async function main(args) {
@@ -148,6 +174,7 @@ async function main(args) {
   const mount = join(temp, 'mount');
   const dmg = join(temp, 'release.dmg');
   const staged = join(temp, app);
+  let keepStaging = false;
   try {
     console.log(`Downloading AI Usage ${appVersion} from GitHub...`);
     await writeFile(dmg, await downloadVerified(), { flag: 'wx', mode: 0o600 });
@@ -164,7 +191,17 @@ async function main(args) {
 
     if (installed) {
       await requireClosedApp();
-      await replaceApp(staged, destination, installed);
+      const downloaded = await lstat(staged);
+      // If the swap or its verification fails, delete only the original staged download.
+      keepStaging = true;
+      try {
+        await replaceApp(staged, destination, installed);
+        keepStaging = false;
+      } catch (error) {
+        const remaining = await pathInfo(staged).catch(() => null);
+        keepStaging = remaining?.dev !== downloaded.dev || remaining?.ino !== downloaded.ino;
+        throw error;
+      }
     } else {
       await moveIntoPlace(staged, destination);
     }
@@ -178,11 +215,12 @@ async function main(args) {
         try { await run('/usr/bin/hdiutil', ['detach', '-quiet', mount]); }
         catch {
           console.error(`Could not eject ${mount}. The temporary files were left in place.`);
-          temp = null;
+          keepStaging = true;
         }
       }
     }
-    if (temp) await rm(temp, { recursive: true, force: true });
+    if (keepStaging) console.error(`Kept the staging directory at ${temp}.`);
+    else await rm(temp, { recursive: true, force: true });
   }
 }
 
