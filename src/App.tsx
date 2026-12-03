@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useState, useCallback, useRef, type CSSProperties } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
@@ -192,57 +192,47 @@ function ProviderRow({ provider: p, nowSec, showRemaining }: {
 }) {
   const meta = PROVIDER_META[p.id];
 
-  // Brand hue normally, warning hue once a limit is nearly spent, so the wash
-  // never competes with the colour that carries the actual signal. The wash and
-  // the headline read the same number, which they did not before: the card went
-  // red off the peak while the headline still showed the 5-hour figure.
   const worst = worstWindow(p);
-  const peak = worst?.used_percent ?? 0;
-  const rgb = p.auth_state !== 'ok' ? NEUTRAL_RGB
-    : peak >= 90 ? DANGER_RGB
-    : meta.rgb;
-
+  const connected = p.auth_state === 'ok';
+  const rgb = !connected ? NEUTRAL_RGB : (worst?.used_percent ?? 0) >= 90 ? DANGER_RGB : meta.rgb;
   const wash = {
     '--wash-a': `rgba(${rgb}, 0.16)`,
     '--wash-b': `rgba(${rgb}, 0.07)`,
     '--edge': `rgba(${rgb}, 0.28)`,
-  } as React.CSSProperties;
-
-  if (p.auth_state !== 'ok') {
-    return (
-      <div className="provider-card dimmed" style={wash}>
-        <div className="provider-head">
-          <span className="provider-icon" style={{ background: meta.tint }}>{meta.icon}</span>
-          <span className="provider-name">{p.display_name}</span>
-          <span className="provider-status">{AUTH_MESSAGES[p.auth_state] ?? p.auth_state}</span>
-        </div>
-        {p.auth_error && <div className="provider-detail">{p.auth_error}</div>}
-      </div>
-    );
-  }
+  } as CSSProperties;
 
   return (
-    <div className="provider-card" style={wash}>
+    <div className={`provider-card${connected ? '' : ' dimmed'}`} style={wash}>
       <div className="provider-head">
-        <span className="provider-icon" style={{ background: meta.tint }}>{meta.icon}</span>
+        <span className="provider-icon" aria-hidden="true" style={{ background: meta.tint }}>{meta.icon}</span>
         <span className="provider-name">{p.display_name}</span>
-        {p.plan_type && <span className="provider-plan">{p.plan_type}</span>}
-        {worst && (
-          <span className="provider-pct" style={{ color: pctTextColor(worst.used_percent) }}>
-            {Math.round(displayPct(worst.used_percent, showRemaining))}%
-          </span>
+        {connected ? (
+          <>
+            {p.plan_type && <span className="provider-plan">{p.plan_type}</span>}
+            {worst && (
+              <span className="provider-pct" style={{ color: pctTextColor(worst.used_percent) }}>
+                {Math.round(displayPct(worst.used_percent, showRemaining))}%
+              </span>
+            )}
+          </>
+        ) : (
+          <span className="provider-status">{AUTH_MESSAGES[p.auth_state] ?? p.auth_state}</span>
         )}
       </div>
-      {p.windows.map(w => {
+      {!connected && p.auth_error && <div className="provider-detail">{p.auth_error}</div>}
+      {connected && p.windows.map(w => {
         const secs = w.resets_at_unix - nowSec;
+        const percent = Math.min(Math.max(displayPct(w.used_percent, showRemaining), 0), 100);
         return (
           <div className="provider-window" key={w.label}>
             <span className="window-label">{w.label}</span>
-            <div className="progress-track">
+            <div className="progress-track" role="meter" aria-label={`${p.display_name} ${w.label}`}
+              aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}
+              aria-valuetext={`${Math.round(percent)}% ${showRemaining ? 'remaining' : 'used'}`}>
               {/* The bar tracks whatever is being shown, so in remaining mode it
                   drains as you spend. Its colour still reads the used figure. */}
               <div className="progress-fill" style={{
-                transform: `scaleX(${Math.min(Math.max(displayPct(w.used_percent, showRemaining), 0), 100) / 100})`,
+                transform: `scaleX(${percent / 100})`,
                 background: barColor(w.used_percent),
               }} />
             </div>

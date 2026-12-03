@@ -112,10 +112,7 @@ html:has(.app) { background: var(--popover-backdrop) !important; }
   font-size: 12px;
 }
 
-/* Each provider sits on a wash of its own hue, so the areas separate by colour
-   rather than by a rule. --wash-a/--wash-b/--edge are set per card in App.tsx,
-   and switch to the warning hue once a provider is actually in danger, so brand
-   colour never competes with the signal that matters. */
+/* Brand wash at rest, warning wash when a model quota runs low. */
 .provider-card {
   padding: 11px 12px 12px;
   border-radius: 9px;
@@ -170,8 +167,7 @@ html:has(.app) { background: var(--popover-backdrop) !important; }
   color: var(--text-2);
 }
 
-/* One line per window: label, meter, reset. The track sits darker than the
-   wash behind it so a filled bar reads at any tint. */
+/* One line per window: label, meter, reset. */
 .provider-window {
   display: flex;
   align-items: center;

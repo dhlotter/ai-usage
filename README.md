@@ -41,39 +41,66 @@ Choose **Used** for a bar that fills towards the limit, or **Remaining** for a b
 
 ## Install
 
-Requires macOS 14 or later and works on both Apple Silicon and Intel. The npm
-installer requires [Node.js](https://nodejs.org/) 22.18 or later. You don't need
-an npm account, and the app itself doesn't need Node.js to run.
+Requires macOS 14 or later and works on both Apple Silicon and Intel. Both
+installers verify the download and install to `/Applications` by default.
+
+### 1. npm (recommended for installs and updates)
+
+Requires [Node.js](https://nodejs.org/) 22.18 or later. You don't need an npm
+account, and the app itself doesn't need Node.js to run.
 
 ```bash
 npx --prefer-online @dhlotter/ai-usage@latest install
 ```
 
-If `npx` asks whether to install the package, confirm. The installer downloads
-the Mac release for that package version, verifies its SHA-256 checksum and app
-signature, and copies `AI Usage.app` to `/Applications`. Open **AI Usage** from
-Finder and look for its icon in the menu bar.
+If `npx` asks whether to install the package, confirm. Run the same command to
+update. Quit AI Usage first if you are updating an older copy. The installer
+leaves your settings alone and does nothing if your version is current or newer.
+
+### 2. Shell script (fresh installs without Node.js)
+
+Download [the installer script](https://github.com/dhlotter/ai-usage/blob/main/install.sh),
+review it, then run it in Terminal:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dhlotter/ai-usage/main/install.sh -o install-ai-usage.sh && less install-ai-usage.sh
+```
+
+If the download fails, stop. After reviewing the script, press **q**, then run:
+
+```bash
+bash install-ai-usage.sh
+```
+
+The script stops if AI Usage is already installed. To update without Node.js,
+quit AI Usage, move the old app to the Trash,
+then run the script again. Both installers accept `--app-dir "$HOME/Applications"`
+if you can't write to `/Applications`.
 
 ### First launch
 
-AI Usage is not notarised. If macOS shows **"AI Usage.app" Not Opened** the
-first time you open it, the installation has already succeeded. You do not need
-to reinstall.
+Open **AI Usage** at the location printed by the installer. For the default
+location, open it from Applications in Finder or use Terminal:
+
+```bash
+open "/Applications/AI Usage.app"
+```
+
+AI Usage is not notarised. If macOS says **Apple could not verify** AI Usage on
+first launch, the app is already installed. You do not need to reinstall.
 
 1. Click **Done**, not **Move to Bin** (or **Move to Trash**).
 2. Open **System Settings > Privacy & Security** and scroll down to **Security**.
 3. If you trust the copy you installed, click **Open Anyway** for AI Usage and
    confirm the next prompt.
 
-This approval applies only to AI Usage. See
+**Open Anyway** appears after you try to launch the app. The approval applies
+only to AI Usage. Once it opens, look for its icon in the menu bar. See
 [Apple's instructions](https://support.apple.com/en-us/102445).
+If macOS says the app is damaged or will harm your Mac, stop there and do not
+override the warning.
 
 ### Already installed?
-
-Run the same command to update. If an update is available, quit AI Usage and
-run the command again. The installer verifies the new copy before replacing the
-old one and leaves your settings alone. If your version is current or newer,
-nothing is downloaded or replaced.
 
 **Settings > General > App** shows the version you are running. Click
 **Check for Updates** to compare it with the latest stable GitHub release. If an
@@ -84,7 +111,7 @@ In **Settings > General > Menu bar**, choose a provider and what to show. A
 quota window can show percentage used, percentage remaining, or time until its
 reset. Choose **Icon only** to hide the text. The popover still opens on click.
 
-### Without Node.js
+### Direct download
 
 Download the `.dmg` from [GitHub Releases](../../releases), open it, and drag
 `AI Usage.app` into Applications. The same [first launch](#first-launch) steps

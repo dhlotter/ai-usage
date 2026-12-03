@@ -42,10 +42,8 @@ a docs change can wait for the next one that does.
 3. `shasum -a 256` the `.dmg`.
 4. `gh release create vX.Y.Z <dmg-path> --notes "..."`.
 
-The checksum goes **in the release notes body as a bare 64-character hex
-string**, not a separate file or field. `install.sh` finds it with a regex
-over the notes text. Match the existing format
-(`` `sha256  <hash>` ``) or the installer silently stops verifying.
+Keep the checksum in the release notes body in the format
+`` `sha256  <hash>` ``. `install.sh` refuses to install without it.
 
 For npm installs, also bump the package version in `scripts/npm-installer/package.json`
 and pin the app version and matching DMG checksum in `scripts/npm-installer/cli.mjs`.
@@ -55,11 +53,8 @@ approval. Publishing to GitHub alone does not update the npm installer.
 
 ## Signing
 
-Ad-hoc signed, not notarised. An Apple Developer account is $99/year for a
-free tool. `install.sh` sidesteps the Gatekeeper quarantine prompt this
-causes because `curl` never sets `com.apple.quarantine`, the same way every
-Homebrew cask install works. A browser download of the `.dmg` still hits the
-prompt; that's expected, not a bug.
+Ad-hoc signed, not notarised. Both terminal installers keep macOS first launch
+assessment in place. Document the supported **Open Anyway** flow in the README.
 
 ## Two real gotchas already hit once each
 

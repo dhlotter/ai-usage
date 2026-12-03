@@ -305,6 +305,7 @@ export function ApiKeyRow({ provider, onSaved }: { provider: string; onSaved: ()
           <input
             className="key-input"
             type="password"
+            aria-label="API key"
             placeholder="Paste API key"
             value={value}
             spellCheck={false}

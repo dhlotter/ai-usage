@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type CSSProperties } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { isEnabled as isAutostartEnabled, enable as enableAutostart, disable as disableAutostart } from '@tauri-apps/plugin-autostart';
@@ -232,42 +232,53 @@ function Providers({ settings, update, data, refresh }: {
   data: ProvidersResponse | null;
   refresh: () => void;
 }) {
+  const [openProvider, setOpenProvider] = useState<string | null>(null);
   const byId = new Map((data?.providers ?? []).map(p => [p.id as string, p]));
 
   return (
-    <>
-      <h2 className="pane-title">Providers</h2>
-      <p className="pane-intro">
-        Each provider is read a different way, depending on what its vendor allows.
-      </p>
+    <section className="providers-settings" aria-labelledby="providers-heading">
+      <h2 className="pane-title" id="providers-heading">Providers</h2>
 
       {PROVIDERS.map(({ id, name }) => {
         const p = byId.get(id);
         const on = settings.enabled[id] ?? false;
         const connected = p?.auth_state === 'ok';
         const setup = PROVIDER_SETUP[id];
+        const expanded = on && openProvider === id;
+        const panelId = `provider-setup-${id}`;
 
         return (
-          <section className="group provider-group" key={id}>
+          <div className="provider-group" key={id}>
             <div className="row">
-              <span className="row-icon" style={{ background: PROVIDER_META[id].tint }}>{PROVIDER_META[id].icon}</span>
+              <span className="row-icon" aria-hidden="true" style={{ '--provider-tint': PROVIDER_META[id].tint } as CSSProperties}>{PROVIDER_META[id].icon}</span>
               <div className="row-text">
                 <span className="row-label">{name}</span>
-                <span className={`row-state ${connected ? 'ok' : ''}`}>
-                  {!on && id === 'antigravity' ? 'Off' : !p ? 'Checking…' : connected
+                <span className={`row-state ${on && connected ? 'ok' : ''}`}>
+                  {!on ? (id === 'antigravity' ? 'Off' : 'Hidden') : !p ? 'Checking…' : connected
                     ? `Connected${p.plan_type ? ` · ${p.plan_type}` : ''}`
                     : (AUTH_MESSAGES[p.auth_state] ?? p.auth_state)}
                 </span>
               </div>
+              <button type="button" className="provider-disclosure" aria-label={`${name} setup`}
+                aria-expanded={expanded} aria-controls={panelId} disabled={!on}
+                onClick={() => setOpenProvider(expanded ? null : id)}>
+                Setup
+                <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+                  <path d={expanded ? 'M2 8l4-4 4 4' : 'M2 4l4 4 4-4'} />
+                </svg>
+              </button>
               <Toggle
                 label={name}
                 value={on}
-                onChange={v => update({ enabled: { ...settings.enabled, [id]: v } })}
+                onChange={v => {
+                  if (!v && openProvider === id) setOpenProvider(null);
+                  update({ enabled: { ...settings.enabled, [id]: v } });
+                }}
               />
             </div>
 
-            {on && (
-              <div className="provider-setup">
+            <div className="provider-setup" id={panelId} hidden={!expanded}>
+              {expanded && <>
                 <p className="provider-help">{setup.how}</p>
 
                 {/* The sign-in command only matters while it is not connected. */}
@@ -278,12 +289,12 @@ function Providers({ settings, update, data, refresh }: {
                 <div className="link-row">
                   {setup.links.map(l => <ExternalLink key={l.url} {...l} />)}
                 </div>
-              </div>
-            )}
-          </section>
+              </>}
+            </div>
+          </div>
         );
       })}
-    </>
+    </section>
   );
 }
 
