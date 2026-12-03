@@ -32,6 +32,7 @@ fn open_settings(app: tauri::AppHandle) {
 
     let built = tauri::WebviewWindowBuilder::new(&app, "settings", tauri::WebviewUrl::default())
         .title("AI Usage Settings")
+        .theme(Some(tauri::Theme::Dark))
         .inner_size(640.0, 460.0)
         .min_inner_size(560.0, 400.0)
         .resizable(true)

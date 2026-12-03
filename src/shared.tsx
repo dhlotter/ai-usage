@@ -178,10 +178,10 @@ export function barColor(pct: number): string {
 
 /** Neutral under 50%, then yellow → orange → red as it approaches 100%. */
 export function pctTextColor(pct: number): string {
-  if (pct < 50) return 'rgba(255, 255, 255, 0.92)';
+  if (pct < 50) return 'var(--text)';
   const t = Math.min(1, (pct - 50) / 50);
   const hue = 50 - 50 * t; // 50° (yellow) → 0° (red)
-  return `hsl(${hue}, 90%, 62%)`;
+  return `hsl(${hue}, 90%, 74%)`;
 }
 
 export const AUTH_MESSAGES: Record<string, string> = {

@@ -149,8 +149,8 @@ export default function App() {
       <div className="titlebar">
         <span className="titlebar-title">AI Usage</span>
         <div className="titlebar-right">
-          <button className="icon-btn" onClick={hardRefresh} title="Refresh"><IconRefresh /></button>
-          <button className="icon-btn" onClick={() => invoke('open_settings').catch(() => {})} title="Settings"><IconGear /></button>
+          <button className="icon-btn" onClick={hardRefresh} title="Refresh" aria-label="Refresh"><IconRefresh /></button>
+          <button className="icon-btn" onClick={() => invoke('open_settings').catch(() => {})} title="Settings" aria-label="Settings"><IconGear /></button>
         </div>
       </div>
 
@@ -226,7 +226,7 @@ function ProviderRow({ provider: p, nowSec, showRemaining }: {
               {/* The bar tracks whatever is being shown, so in remaining mode it
                   drains as you spend. Its colour still reads the used figure. */}
               <div className="progress-fill" style={{
-                width: `${Math.min(Math.max(displayPct(w.used_percent, showRemaining), 0), 100)}%`,
+                transform: `scaleX(${Math.min(Math.max(displayPct(w.used_percent, showRemaining), 0), 100) / 100})`,
                 background: barColor(w.used_percent),
               }} />
             </div>
@@ -240,7 +240,7 @@ function ProviderRow({ provider: p, nowSec, showRemaining }: {
 
 function IconGear() {
   return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <circle cx="12" cy="12" r="3" />
       <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
     </svg>
@@ -249,7 +249,7 @@ function IconGear() {
 
 function IconRefresh() {
   return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <polyline points="23 4 23 10 17 10" />
       <polyline points="1 20 1 14 7 14" />
       <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />

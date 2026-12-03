@@ -13,6 +13,7 @@
     "windows": [
       {
         "title": "AI Usage",
+        "theme": "Dark",
         "width": 360,
         "height": 480,
         "resizable": false,

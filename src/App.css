@@ -1,9 +1,12 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
+  color-scheme: dark;
   --text:        rgba(255, 255, 255, 0.92);
-  --text-2:      rgba(255, 255, 255, 0.55);
-  --text-3:      rgba(255, 255, 255, 0.35);
+  --text-2:      #bec3cc;
+  --text-3:      #a5abb6;
+  --popover-backdrop: rgba(28, 30, 34, 0.94);
+  --focus-ring:  #b5d5ff;
   --separator:   rgba(255, 255, 255, 0.08);
   --separator-2: rgba(255, 255, 255, 0.05);
   --surface:     transparent;
@@ -29,6 +32,14 @@ html, body, #root {
 }
 
 input, select { font-family: inherit; cursor: pointer; }
+
+:is(button, input, select, a):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Keep the tint over the native material without changing the measured app height. */
+html:has(.app) { background: var(--popover-backdrop) !important; }
 
 .app {
   display: flex;
@@ -110,7 +121,7 @@ input, select { font-family: inherit; cursor: pointer; }
   flex-direction: column;
   gap: 8px;
 }
-.provider-card.dimmed { opacity: 0.62; }
+.provider-card.dimmed .provider-icon { opacity: 0.62; }
 
 .provider-head {
   display: flex;
@@ -152,7 +163,7 @@ input, select { font-family: inherit; cursor: pointer; }
 }
 .provider-status {
   font-size: 12px;
-  color: var(--text-3);
+  color: var(--text-2);
 }
 
 /* One line per window: label, meter, reset. The track sits darker than the
@@ -188,7 +199,12 @@ input, select { font-family: inherit; cursor: pointer; }
 .progress-fill {
   height: 100%;
   border-radius: 2px;
-  transition: width 0.42s cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: left;
+  transition: transform 0.42s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-fill { transition: none; }
 }
 
 .provider-detail {
@@ -259,7 +275,6 @@ input, select { font-family: inherit; cursor: pointer; }
   border: 1px solid var(--separator);
   border-radius: 6px;
   padding: 5px 8px;
-  outline: none;
 }
 .key-input:focus { border-color: var(--blue); }
 .key-input::placeholder { color: var(--text-3); }
@@ -332,10 +347,8 @@ input, select { font-family: inherit; cursor: pointer; }
   border-radius: 5px;
   padding: 4px 22px 4px 8px;
   cursor: pointer;
-  outline: none;
 }
 .native-select:hover { background-color: rgba(255, 255, 255, 0.12); }
-.native-select:focus { box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.4); }
 .native-select.disabled, .native-select:disabled {
   opacity: 0.4;
   cursor: not-allowed;
