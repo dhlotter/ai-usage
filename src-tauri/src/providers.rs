@@ -44,6 +44,16 @@ fn cached(id: &str) -> Option<ProviderUsage> {
     if entry.valid_until_unix > now { Some(entry.result.clone()) } else { None }
 }
 
+/// The newest result for a provider, failures included, even after its TTL ran
+/// out. The TTL only decides when to fetch again, never which result is shown.
+fn latest(id: &str) -> Option<ProviderUsage> {
+    cache().lock().ok()?.get(id).map(|e| e.result.clone())
+}
+
+fn cache_expiry(id: &str) -> i64 {
+    cache().lock().ok().and_then(|m| m.get(id).map(|e| e.valid_until_unix)).unwrap_or(0)
+}
+
 fn put_cache(id: &str, result: ProviderUsage, ttl_secs: i64) {
     let now = Local::now().timestamp();
     if let Ok(mut map) = cache().lock() {
@@ -818,6 +828,29 @@ mod tests {
     }
 
     #[test]
+    fn next_due_waits_the_interval_but_never_less_than_the_cache() {
+        assert_eq!(next_due(1000, 300, 1060, true), 1300, "a good reading waits the whole interval");
+        assert_eq!(next_due(1000, 30, 1060, true), 1060, "never lands on a cache hit");
+        assert_eq!(next_due(1000, 300, 1060, false), 1060, "a failure retries at its own backoff");
+        assert_eq!(next_due(1000, 300, 1010, false), 1030, "but not sooner than 30 seconds");
+    }
+
+    #[test]
+    fn cached_read_prefers_a_newer_failure_over_an_older_good_reading() {
+        invalidate("claude");
+        put_good("claude", usage("claude", "ok", 42.0));
+        // A failure past the sign-in grace sits in the cache with its TTL already spent.
+        if let Ok(mut m) = cache().lock() {
+            m.insert("claude".into(), Cached { result: usage("claude", "auth_failed", 0.0), valid_until_unix: 0 });
+        }
+
+        let res = get_cached_providers(vec!["claude".into()]);
+
+        assert_eq!(res.providers[0].auth_state, "auth_failed", "a retry deadline must not bring the old quota back");
+        invalidate("claude");
+    }
+
+    #[test]
     fn auth_failure_is_shown_once_it_repeats() {
         let id = "test-auth";
         put_good(id, usage(id, "ok", 42.0));
@@ -1090,10 +1123,11 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
 /// provider took. The numbers are usually already sitting in memory by then,
 /// put there by `warm_cache` at launch, they just had no way to reach the UI.
 ///
-/// Falls back to `last_good` when the TTL cache has expired: a reading a few
-/// minutes old renders instantly and is replaced by the live refresh a moment
-/// later, which beats a blank panel. Providers with nothing known are omitted
-/// rather than faked, so the row appears when it has something to say.
+/// Shows the newest cached result even when its TTL has run out, so a retry
+/// deadline never decides what is on screen. It falls back to `last_good` only
+/// when nothing was cached, which beats a blank panel. Providers with nothing
+/// known are omitted rather than faked, so the row appears when it has something
+/// to say.
 #[tauri::command]
 pub fn get_cached_providers(enabled: Vec<String>) -> ProvidersResponse {
     let want = |id: &str| enabled.iter().any(|e| e == id);
@@ -1102,7 +1136,7 @@ pub fn get_cached_providers(enabled: Vec<String>) -> ProvidersResponse {
         .iter()
         .filter(|id| want(id))
         .filter_map(|id| {
-            cached(id).or_else(|| last_good().lock().ok()?.get(*id).cloned())
+            latest(id).or_else(|| last_good().lock().ok()?.get(*id).cloned())
         })
         .collect();
 
@@ -1123,36 +1157,62 @@ pub async fn force_refresh_providers(enabled: Vec<String>) -> Result<ProvidersRe
 /// Providers and interval the background loop refreshes, set by the popover.
 static REFRESH_PLAN: Mutex<(Vec<String>, u64)> = Mutex::new((Vec::new(), 60));
 
+/// Per provider scheduling for the background loop. `running` keeps it to one
+/// worker per provider, `due` is the earliest time the next fetch is useful.
+struct Bg { running: bool, due: i64 }
+
+fn bg() -> &'static Mutex<HashMap<String, Bg>> {
+    static B: OnceLock<Mutex<HashMap<String, Bg>>> = OnceLock::new();
+    B.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A good reading waits a full interval, but never less than the cache TTL, so a
+/// tick cannot land on a cache hit and burn the interval. A failure retries at
+/// its own backoff, not sooner than 30 seconds.
+fn next_due(now: i64, secs: u64, expiry: i64, ok: bool) -> i64 {
+    if ok { (now + secs as i64).max(expiry) } else { expiry.max(now + 30) }
+}
+
 #[tauri::command]
 pub fn set_refresh_plan(enabled: Vec<String>, secs: u64) {
     if let Ok(mut plan) = REFRESH_PLAN.lock() { *plan = (enabled, secs.max(30)); }
+    // A changed plan applies at once, so a shorter interval is not held back by an old deadline.
+    if let Ok(mut map) = bg().lock() { for b in map.values_mut() { b.due = 0; } }
 }
 
 /// Keeps the cache fresh while the popover is hidden. The popover's own timer
 /// lives in its web view, which macOS slows or stops once the window is hidden
 /// (it hides on focus loss), so without this the numbers go stale the moment
-/// the popover closes. Each provider is fetched on its own thread and announces
-/// itself when done, so one slow provider never holds back the others.
+/// the popover closes. Each provider has its own schedule and at most one
+/// worker, so one slow provider never holds back or piles up behind the others.
 pub fn start_background_refresh(app: tauri::AppHandle) {
     use tauri::Emitter;
     // Until the popover says otherwise, refresh what warm_cache fetches, so a
     // popover that has not loaded yet (it starts hidden) still gets fresh data.
     set_refresh_plan(PROVIDER_IDS.iter().filter(|id| **id != "antigravity").map(|id| (*id).to_string()).collect(), 60);
-    std::thread::spawn(move || {
-        let mut last = std::time::Instant::now();
-        loop {
-            // Short ticks so a change of interval or provider list applies at once.
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            let (enabled, secs) = REFRESH_PLAN.lock().map(|p| p.clone()).unwrap_or_default();
-            if enabled.is_empty() || last.elapsed().as_secs() < secs { continue; }
-            last = std::time::Instant::now();
-            // A provider still inside its cache TTL or backoff answers from cache.
-            for id in enabled {
-                let app = app.clone();
-                std::thread::spawn(move || {
-                    if fetch_one(&id, false).is_some() { let _ = app.emit("providers-updated", ()); }
-                });
-            }
+    std::thread::spawn(move || loop {
+        // Short ticks so a change of interval or provider list applies at once.
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let (enabled, secs) = REFRESH_PLAN.lock().map(|p| p.clone()).unwrap_or_default();
+        let now = Local::now().timestamp();
+        for id in enabled {
+            let go = bg().lock().map(|mut m| {
+                let b = m.entry(id.clone()).or_insert(Bg { running: false, due: 0 });
+                if b.running || now < b.due { return false; }
+                b.running = true;
+                true
+            }).unwrap_or(false);
+            if !go { continue; }
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let res = std::panic::catch_unwind(|| fetch_one(&id, false)).ok().flatten();
+                let now = Local::now().timestamp();
+                let ok = res.as_ref().map_or(false, |r| r.auth_state == "ok");
+                if let Ok(mut m) = bg().lock() {
+                    m.insert(id.clone(), Bg { running: false, due: next_due(now, secs, cache_expiry(&id), ok) });
+                }
+                if res.is_some() { let _ = app.emit("providers-updated", ()); }
+            });
         }
     });
 }
