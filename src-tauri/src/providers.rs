@@ -1141,7 +1141,15 @@ pub async fn get_providers(enabled: Vec<String>) -> Result<ProvidersResponse, St
         .await.map_err(|e| e.to_string())
 }
 
+/// One fetch per provider at a time, shared by warmup, the popover and the
+/// background loop. A caller that waits here then finds the cache filled by the
+/// fetch it waited for, so overlapping callers send one request, not several.
+static FLIGHT: [Mutex<()>; PROVIDER_IDS.len()] = [const { Mutex::new(()) }; PROVIDER_IDS.len()];
+
 fn fetch_one(id: &str, force: bool) -> Option<ProviderUsage> {
+    let slot = PROVIDER_IDS.iter().position(|p| *p == id)?;
+    let _flight = FLIGHT[slot].lock().unwrap_or_else(|e| e.into_inner());
+    // Taken after the wait, so a result is judged against invalidations since now, not since queueing.
     begin(id);
     let result = match id {
         "claude" => Some(fetch_claude()),
@@ -1167,12 +1175,16 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
     // Fetched in parallel: run back to back these take the sum of all three
     // (~1.8s), which is long enough to show an empty popover on a cold start.
     // ponytail: a thread per provider per refresh, a pool only if this grows.
-    let handles: Vec<std::thread::JoinHandle<Option<ProviderUsage>>> = PROVIDER_IDS.iter()
+    let handles: Vec<(&str, u64, std::thread::JoinHandle<Option<ProviderUsage>>)> = PROVIDER_IDS.iter()
         .filter(|id| want(id))
-        .map(|id| std::thread::spawn(move || fetch_one(id, force)))
+        .map(|id| (*id, gen_of(id), std::thread::spawn(move || fetch_one(id, force))))
         .collect();
 
-    let providers: Vec<ProviderUsage> = handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect();
+    // A provider invalidated while the slower ones were still running (a key
+    // removed in Settings) is dropped, so the response cannot report it as connected.
+    let providers: Vec<ProviderUsage> = handles.into_iter()
+        .filter_map(|(id, started, h)| h.join().ok().flatten().filter(|_| gen_of(id) == started))
+        .collect();
 
     ProvidersResponse::from_readings(providers)
 }
@@ -1268,10 +1280,14 @@ pub fn start_background_refresh(app: tauri::AppHandle) {
             if !go { continue; }
             let app = app.clone();
             std::thread::spawn(move || {
-                let res = std::panic::catch_unwind(|| fetch_one(&id, false)).ok().flatten();
+                let outcome = std::panic::catch_unwind(|| fetch_one(&id, false));
+                let panicked = outcome.is_err();
+                let res = outcome.ok().flatten();
                 let now = Local::now().timestamp();
                 let (expiry, failed, at) = cache_state(&id);
-                let failed = failed || res.is_none();
+                // No result means a refused stale one (the cache then holds a newer entry
+                // whose own flag is right), unless the fetch panicked or the id is unknown.
+                let failed = failed || panicked || (res.is_none() && expiry == 0);
                 // The plan is read under the same lock as the write, so a setting
                 // changed meanwhile either applies here or resets this deadline after.
                 if let Ok(mut m) = bg().lock() {
