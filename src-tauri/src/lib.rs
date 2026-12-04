@@ -69,6 +69,7 @@ pub fn run() {
             providers::get_providers,
             providers::force_refresh_providers,
             providers::get_cached_providers,
+            providers::set_refresh_plan,
             providers::has_provider_key,
             providers::set_provider_key,
             providers::clear_provider_key,
@@ -84,6 +85,7 @@ pub fn run() {
 
             // Start fetching immediately rather than waiting for the webview.
             providers::warm_cache();
+            providers::start_background_refresh(app.handle().clone());
 
             // Apply macOS vibrancy to the main window — Popover material matches system menu dropdowns
             #[cfg(target_os = "macos")]

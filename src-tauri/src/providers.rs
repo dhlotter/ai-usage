@@ -1029,7 +1029,7 @@ mod tests {
 
 // ── Public command ──────────────────────────────────────────────────
 
-#[derive(Serialize, Deserialize, Debug, Default)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct ProvidersResponse {
     pub providers: Vec<ProviderUsage>,
     pub updated_at_unix: Option<i64>,
@@ -1106,6 +1106,37 @@ pub fn get_cached_providers(enabled: Vec<String>) -> ProvidersResponse {
 pub async fn force_refresh_providers(enabled: Vec<String>) -> Result<ProvidersResponse, String> {
     tauri::async_runtime::spawn_blocking(move || fetch_providers(enabled, true))
         .await.map_err(|e| e.to_string())
+}
+
+/// Providers and interval the background loop refreshes, set by the popover.
+static REFRESH_PLAN: Mutex<(Vec<String>, u64)> = Mutex::new((Vec::new(), 60));
+
+#[tauri::command]
+pub fn set_refresh_plan(enabled: Vec<String>, secs: u64) {
+    if let Ok(mut plan) = REFRESH_PLAN.lock() { *plan = (enabled, secs.max(30)); }
+}
+
+/// Keeps the cache fresh while the popover is hidden. The popover's own timer
+/// lives in its web view, which macOS slows or stops once the window is hidden
+/// (it hides on focus loss), so without this the numbers go stale the moment
+/// the popover closes. Emits the result so a live popover and the tray update.
+pub fn start_background_refresh(app: tauri::AppHandle) {
+    use tauri::Emitter;
+    // Until the popover says otherwise, refresh what warm_cache fetches, so a
+    // popover that has not loaded yet (it starts hidden) still gets fresh data.
+    set_refresh_plan(PROVIDER_IDS.iter().filter(|id| **id != "antigravity").map(|id| (*id).to_string()).collect(), 60);
+    std::thread::spawn(move || {
+        let mut last = std::time::Instant::now();
+        loop {
+            // Short ticks so a change of interval or provider list applies at once.
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let (enabled, secs) = REFRESH_PLAN.lock().map(|p| p.clone()).unwrap_or_default();
+            // Never sooner than the cache TTL, or the fetch is answered from cache.
+            if enabled.is_empty() || last.elapsed().as_secs() < secs.max(MIN_FETCH_INTERVAL_SECS as u64 + 2) { continue; }
+            last = std::time::Instant::now();
+            let _ = app.emit("providers-updated", fetch_providers(enabled, false));
+        }
+    });
 }
 
 /// Populate the cache at launch so the first click renders from a warm cache.

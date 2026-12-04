@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback, useRef, type CSSProperties } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
+import { listen } from '@tauri-apps/api/event';
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
 import {
   AUTH_MESSAGES, DANGER_RGB, NEUTRAL_RGB, PROVIDER_META, ProviderUsage, ProvidersResponse, Settings,
@@ -134,6 +135,22 @@ export default function App() {
     }, settings.refreshSecs * 1000);
     return () => clearInterval(iv);
   }, [refresh, settings.refreshSecs]);
+
+  // The refresh timer above stops while the popover is hidden, so the Rust side
+  // refreshes on the same interval and pushes the result here.
+  useEffect(() => {
+    invoke('set_refresh_plan', { enabled: enabledKey.split(',').filter(Boolean), secs: settings.refreshSecs }).catch(() => {});
+  }, [enabledKey, settings.refreshSecs]);
+
+  useEffect(() => {
+    const off = listen<ProvidersResponse>('providers-updated', e => {
+      if (!manualRefresh.current) setData(e.payload);
+    });
+    // Showing the popover repaints from the cache the background loop kept warm.
+    const onFocus = () => { if (!manualRefresh.current) void refresh(); };
+    window.addEventListener('focus', onFocus);
+    return () => { void off.then(f => f()); window.removeEventListener('focus', onFocus); };
+  }, [refresh]);
 
   const nowSec = Math.floor(Date.now() / 1000);
 
