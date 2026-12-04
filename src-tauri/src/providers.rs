@@ -30,6 +30,8 @@ const PROVIDER_IDS: [&str; 4] = ["claude", "codex", "glm", "antigravity"];
 struct Cached {
     result: ProviderUsage,
     valid_until_unix: i64,
+    /// True when this entry stands in for a failed fetch, even if it shows the last good reading.
+    failed: bool,
 }
 
 fn cache() -> &'static Mutex<HashMap<String, Cached>> {
@@ -50,14 +52,38 @@ fn latest(id: &str) -> Option<ProviderUsage> {
     cache().lock().ok()?.get(id).map(|e| e.result.clone())
 }
 
-fn cache_expiry(id: &str) -> i64 {
-    cache().lock().ok().and_then(|m| m.get(id).map(|e| e.valid_until_unix)).unwrap_or(0)
+/// When the cached entry stops answering, and whether it stands in for a failure.
+fn cache_state(id: &str) -> (i64, bool) {
+    cache().lock().ok().and_then(|m| m.get(id).map(|e| (e.valid_until_unix, e.failed))).unwrap_or((0, false))
 }
 
-fn put_cache(id: &str, result: ProviderUsage, ttl_secs: i64) {
+/// Bumped by `invalidate`, so a fetch that started before it can tell its result is stale.
+fn gens() -> &'static Mutex<HashMap<String, u64>> {
+    static G: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    G.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn gen_of(id: &str) -> u64 {
+    gens().lock().ok().and_then(|m| m.get(id).copied()).unwrap_or(0)
+}
+
+thread_local! {
+    /// The provider and generation the fetch on this thread started under.
+    static STARTED: std::cell::RefCell<Option<(String, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// True when the provider was invalidated after this thread's fetch began, for
+/// example a key removed while its request was still in flight. Such a result
+/// must not be written back, or it would restore what the user just cleared.
+fn stale(id: &str) -> bool {
+    STARTED.with(|s| s.borrow().as_ref().is_some_and(|(i, g)| i == id && *g != gen_of(id)))
+}
+
+fn put_cache(id: &str, result: ProviderUsage, ttl_secs: i64, failed: bool) {
+    if stale(id) { return; }
     let now = Local::now().timestamp();
     if let Ok(mut map) = cache().lock() {
-        map.insert(id.to_string(), Cached { result, valid_until_unix: now + ttl_secs });
+        map.insert(id.to_string(), Cached { result, valid_until_unix: now + ttl_secs, failed });
     }
 }
 
@@ -65,6 +91,7 @@ fn put_cache(id: &str, result: ProviderUsage, ttl_secs: i64) {
 /// failed auth sits behind ERROR_BACKOFF_SECS, and saving a key looks like it
 /// did nothing for a minute.
 fn invalidate(id: &str) {
+    if let Ok(mut map) = gens().lock() { *map.entry(id.to_string()).or_insert(0) += 1; }
     if let Ok(mut map) = cache().lock() { map.remove(id); }
     if let Ok(mut map) = last_good().lock() { map.remove(id); }
     if let Ok(mut map) = auth_fails().lock() { map.remove(id); }
@@ -77,6 +104,7 @@ fn last_good() -> &'static Mutex<HashMap<String, ProviderUsage>> {
 }
 
 fn put_good(id: &str, result: ProviderUsage) {
+    if stale(id) { return; }
     if let Ok(mut map) = last_good().lock() {
         map.insert(id.to_string(), result);
     }
@@ -88,7 +116,7 @@ fn publish_quota(id: &str, mut result: ProviderUsage) -> ProviderUsage {
         result.updated_at_unix = Some(Local::now().timestamp());
     }
     put_good(id, result.clone());
-    put_cache(id, result.clone(), MIN_FETCH_INTERVAL_SECS);
+    put_cache(id, result.clone(), MIN_FETCH_INTERVAL_SECS, false);
     result
 }
 
@@ -119,12 +147,12 @@ fn degrade(id: &str, failure: ProviderUsage, backoff_secs: i64) -> ProviderUsage
     if transient {
         if let Ok(map) = last_good().lock() {
             if let Some(good) = map.get(id).cloned() {
-                put_cache(id, good.clone(), backoff);
+                put_cache(id, good.clone(), backoff, true);
                 return good;
             }
         }
     }
-    put_cache(id, failure.clone(), backoff);
+    put_cache(id, failure.clone(), backoff, true);
     failure
 }
 
@@ -560,7 +588,7 @@ fn fetch_antigravity(force: bool) -> ProviderUsage {
 fn cache_ag_failure(failure: ProviderUsage, backoff_secs: i64) -> ProviderUsage {
     // Once both sources fail, do not present the last reading as live quota.
     if let Ok(mut map) = last_good().lock() { map.remove("antigravity"); }
-    put_cache("antigravity", failure.clone(), backoff_secs);
+    put_cache("antigravity", failure.clone(), backoff_secs, true);
     failure
 }
 
@@ -828,26 +856,42 @@ mod tests {
     }
 
     #[test]
-    fn next_due_waits_the_interval_but_never_less_than_the_cache() {
-        assert_eq!(next_due(1000, 300, 1060, true), 1300, "a good reading waits the whole interval");
-        assert_eq!(next_due(1000, 30, 1060, true), 1060, "never lands on a cache hit");
-        assert_eq!(next_due(1000, 300, 1060, false), 1060, "a failure retries at its own backoff");
-        assert_eq!(next_due(1000, 300, 1010, false), 1030, "but not sooner than 30 seconds");
+    fn next_due_counts_from_the_reading_and_retries_failures_sooner() {
+        assert_eq!(next_due(1000, 1000, 300, 1060, false), 1300, "a good reading waits the whole interval");
+        assert_eq!(next_due(1005, 1000, 60, 1060, false), 1060, "a cache hit does not restart the interval");
+        assert_eq!(next_due(1000, 1000, 30, 1060, false), 1060, "never lands on a cache hit");
+        assert_eq!(next_due(1000, 1000, 300, 1060, true), 1060, "a failure retries at its own backoff");
+        assert_eq!(next_due(1000, 1000, 300, 1010, true), 1030, "but not sooner than 30 seconds");
+    }
+
+    #[test]
+    fn a_fetch_started_before_invalidate_cannot_write_back() {
+        // Own provider id, so the tests that use the real ids do not race this one.
+        let id = "test-stale";
+        invalidate(id);
+        STARTED.with(|s| *s.borrow_mut() = Some((id.to_string(), gen_of(id))));
+        invalidate(id); // the user removed the key while the request was in flight
+        put_good(id, usage(id, "ok", 42.0));
+        put_cache(id, usage(id, "ok", 42.0), 60, false);
+        STARTED.with(|s| *s.borrow_mut() = None);
+
+        assert!(latest(id).is_none() && last_good().lock().unwrap().get(id).is_none(), "the stale result must be dropped");
+        invalidate(id);
     }
 
     #[test]
     fn cached_read_prefers_a_newer_failure_over_an_older_good_reading() {
-        invalidate("claude");
-        put_good("claude", usage("claude", "ok", 42.0));
+        invalidate("glm");
+        put_good("glm", usage("glm", "ok", 42.0));
         // A failure past the sign-in grace sits in the cache with its TTL already spent.
         if let Ok(mut m) = cache().lock() {
-            m.insert("claude".into(), Cached { result: usage("claude", "auth_failed", 0.0), valid_until_unix: 0 });
+            m.insert("glm".into(), Cached { result: usage("glm", "auth_failed", 0.0), valid_until_unix: 0, failed: true });
         }
 
-        let res = get_cached_providers(vec!["claude".into()]);
+        let res = get_cached_providers(vec!["glm".into()]);
 
         assert_eq!(res.providers[0].auth_state, "auth_failed", "a retry deadline must not bring the old quota back");
-        invalidate("claude");
+        invalidate("glm");
     }
 
     #[test]
@@ -1085,13 +1129,16 @@ pub async fn get_providers(enabled: Vec<String>) -> Result<ProvidersResponse, St
 }
 
 fn fetch_one(id: &str, force: bool) -> Option<ProviderUsage> {
-    match id {
+    STARTED.with(|s| *s.borrow_mut() = Some((id.to_string(), gen_of(id))));
+    let result = match id {
         "claude" => Some(fetch_claude()),
         "codex" => Some(fetch_codex()),
         "glm" => Some(fetch_glm()),
         "antigravity" => Some(fetch_antigravity(force)),
         _ => None,
-    }
+    };
+    STARTED.with(|s| *s.borrow_mut() = None);
+    result
 }
 
 fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
@@ -1166,11 +1213,12 @@ fn bg() -> &'static Mutex<HashMap<String, Bg>> {
     B.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// A good reading waits a full interval, but never less than the cache TTL, so a
-/// tick cannot land on a cache hit and burn the interval. A failure retries at
-/// its own backoff, not sooner than 30 seconds.
-fn next_due(now: i64, secs: u64, expiry: i64, ok: bool) -> i64 {
-    if ok { (now + secs as i64).max(expiry) } else { expiry.max(now + 30) }
+/// A good reading waits a full interval counted from when it was read, so a
+/// cache hit on a reading taken a moment ago does not restart the interval, and
+/// never less than the cache TTL, so a tick cannot land on a cache hit. A failure
+/// retries at its own backoff, not sooner than 30 seconds.
+fn next_due(now: i64, read_at: i64, secs: u64, expiry: i64, failed: bool) -> i64 {
+    if failed { expiry.max(now + 30) } else { (read_at + secs as i64).max(expiry) }
 }
 
 #[tauri::command]
@@ -1193,7 +1241,7 @@ pub fn start_background_refresh(app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
         // Short ticks so a change of interval or provider list applies at once.
         std::thread::sleep(std::time::Duration::from_secs(5));
-        let (enabled, secs) = REFRESH_PLAN.lock().map(|p| p.clone()).unwrap_or_default();
+        let enabled = REFRESH_PLAN.lock().map(|p| p.0.clone()).unwrap_or_default();
         let now = Local::now().timestamp();
         for id in enabled {
             let go = bg().lock().map(|mut m| {
@@ -1207,9 +1255,13 @@ pub fn start_background_refresh(app: tauri::AppHandle) {
             std::thread::spawn(move || {
                 let res = std::panic::catch_unwind(|| fetch_one(&id, false)).ok().flatten();
                 let now = Local::now().timestamp();
-                let ok = res.as_ref().map_or(false, |r| r.auth_state == "ok");
+                let (expiry, failed) = cache_state(&id);
+                let failed = failed || res.is_none();
+                let read_at = res.as_ref().and_then(|r| r.updated_at_unix).unwrap_or(now);
+                // Read the interval now, not at spawn, so a setting changed mid fetch applies.
+                let secs = REFRESH_PLAN.lock().map(|p| p.1).unwrap_or(60);
                 if let Ok(mut m) = bg().lock() {
-                    m.insert(id.clone(), Bg { running: false, due: next_due(now, secs, cache_expiry(&id), ok) });
+                    m.insert(id.clone(), Bg { running: false, due: next_due(now, read_at, secs, expiry, failed) });
                 }
                 if res.is_some() { let _ = app.emit("providers-updated", ()); }
             });

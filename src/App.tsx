@@ -9,6 +9,8 @@ import {
 } from './shared';
 import './App.css';
 
+const PROVIDER_ORDER = ['claude', 'codex', 'glm', 'antigravity'];
+
 export default function App() {
   const [data, setData] = useState<ProvidersResponse | null>(null);
   const [settings, setSettings] = useState<Settings>(loadSettings);
@@ -62,7 +64,7 @@ export default function App() {
       const providers = [
         ...old.map(p => view.providers.find(v => v.id === p.id) ?? p),
         ...view.providers.filter(v => enabled.includes(v.id) && !old.some(p => p.id === v.id)),
-      ];
+      ].sort((a, b) => PROVIDER_ORDER.indexOf(a.id) - PROVIDER_ORDER.indexOf(b.id));
       const stamps = providers.map(p => p.updated_at_unix ?? 0);
       return { providers, updated_at_unix: Math.max(0, ...stamps) || null };
     });
