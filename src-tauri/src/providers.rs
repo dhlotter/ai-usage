@@ -769,9 +769,14 @@ fn keychain_service(provider: &str) -> String {
 }
 
 /// Whether a key is stored, never the key itself: secrets only travel inward.
+fn provider_key_exists(provider: &str) -> bool {
+    read_keychain(&keychain_service(provider)).map(|k| !k.is_empty()).unwrap_or(false)
+}
+
+/// Async and off the main thread, so a Keychain prompt nobody answered cannot freeze the window.
 #[tauri::command]
-pub fn has_provider_key(provider: String) -> bool {
-    read_keychain(&keychain_service(&provider)).map(|k| !k.is_empty()).unwrap_or(false)
+pub async fn has_provider_key(provider: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || provider_key_exists(&provider)).await.unwrap_or(false)
 }
 
 #[tauri::command]
@@ -1110,11 +1115,11 @@ mod tests {
         let secret = "round-trip-canary";
 
         set_provider_key(provider.clone(), secret.into()).expect("write key");
-        assert!(has_provider_key(provider.clone()), "key should be stored");
+        assert!(provider_key_exists(&provider), "key should be stored");
         assert_eq!(read_keychain(&keychain_service(&provider)).unwrap(), secret);
 
         clear_provider_key(provider.clone()).expect("remove key");
-        assert!(!has_provider_key(provider), "key should be gone");
+        assert!(!provider_key_exists(&provider), "key should be gone");
     }
 }
 
@@ -1224,11 +1229,15 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
     let done: Vec<(&str, Option<(ProviderUsage, u64)>)> = handles.into_iter()
         .filter_map(|(id, h)| h.join().ok().map(|r| (id, r)))
         .collect();
+    // A timeout placeholder gives way to anything newer in the cache. That read
+    // comes before the generation check, so a key removed after it still fails the check.
     let providers: Vec<ProviderUsage> = done.into_iter()
-        .filter_map(|(id, r)| r.filter(|(_, g)| gen_of(id) == *g).map(|(u, _)| u))
-        // A fetch that finished while the slower providers ran may have cached
-        // something newer than a timeout placeholder, so prefer the cache.
-        .map(|u| if u.auth_state == "network_error" { latest(&u.id).unwrap_or(u) } else { u })
+        .filter_map(|(id, r)| r.map(|(u, g)| {
+            let u = if u.auth_state == "network_error" { latest(id).unwrap_or(u) } else { u };
+            (id, u, g)
+        }))
+        .filter(|(id, _, g)| gen_of(id) == *g)
+        .map(|(_, u, _)| u)
         .collect();
 
     ProvidersResponse::from_readings(providers)
