@@ -30,6 +30,10 @@ const PROVIDER_IDS: [&str; 4] = ["claude", "codex", "glm", "antigravity"];
 struct Cached {
     result: ProviderUsage,
     valid_until_unix: i64,
+    /// True when this entry stands in for a failed fetch, even if it shows the last good reading.
+    failed: bool,
+    /// When the fetch that produced this entry finished.
+    at: i64,
 }
 
 fn cache() -> &'static Mutex<HashMap<String, Cached>> {
@@ -44,10 +48,53 @@ fn cached(id: &str) -> Option<ProviderUsage> {
     if entry.valid_until_unix > now { Some(entry.result.clone()) } else { None }
 }
 
-fn put_cache(id: &str, result: ProviderUsage, ttl_secs: i64) {
+/// The newest result for a provider, failures included, even after its TTL ran
+/// out. The TTL only decides when to fetch again, never which result is shown.
+fn latest(id: &str) -> Option<ProviderUsage> {
+    cache().lock().ok()?.get(id).map(|e| e.result.clone())
+}
+
+/// When the cached entry stops answering, whether it stands in for a failure,
+/// and when its fetch finished. One lookup, so the three always agree.
+fn cache_state(id: &str) -> (i64, bool, i64) {
+    cache().lock().ok().and_then(|m| m.get(id).map(|e| (e.valid_until_unix, e.failed, e.at))).unwrap_or((0, false, 0))
+}
+
+/// Bumped by `invalidate`, so a fetch that started before it can tell its result is stale.
+fn gens() -> &'static Mutex<HashMap<String, u64>> {
+    static G: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    G.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn gen_of(id: &str) -> u64 {
+    gens().lock().ok().and_then(|m| m.get(id).copied()).unwrap_or(0)
+}
+
+thread_local! {
+    /// The provider and generation the fetch on this thread started under.
+    static STARTED: std::cell::RefCell<Option<(String, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// True when the provider was invalidated after this thread's fetch began, for
+/// example a key removed while its request was still in flight. Such a result
+/// must not be written back, or it would restore what the user just cleared.
+fn stale(id: &str) -> bool {
+    STARTED.with(|s| s.borrow().as_ref().is_some_and(|(i, g)| i == id && *g != gen_of(id)))
+}
+
+/// Marks the start of a fetch on this thread under the provider's current generation.
+fn begin(id: &str) {
+    STARTED.with(|s| *s.borrow_mut() = Some((id.to_string(), gen_of(id))));
+}
+
+// Lock order is always gens, then the cache or last_good, so the stale check and
+// the write happen under one lock and `invalidate` cannot slip between them.
+fn put_cache(id: &str, result: ProviderUsage, ttl_secs: i64, failed: bool) {
+    let Ok(g) = gens().lock() else { return };
+    if STARTED.with(|s| s.borrow().as_ref().is_some_and(|(i, n)| i == id && *n != g.get(id).copied().unwrap_or(0))) { return; }
     let now = Local::now().timestamp();
     if let Ok(mut map) = cache().lock() {
-        map.insert(id.to_string(), Cached { result, valid_until_unix: now + ttl_secs });
+        map.insert(id.to_string(), Cached { result, valid_until_unix: now + ttl_secs, failed, at: now });
     }
 }
 
@@ -55,6 +102,8 @@ fn put_cache(id: &str, result: ProviderUsage, ttl_secs: i64) {
 /// failed auth sits behind ERROR_BACKOFF_SECS, and saving a key looks like it
 /// did nothing for a minute.
 fn invalidate(id: &str) {
+    let Ok(mut g) = gens().lock() else { return };
+    *g.entry(id.to_string()).or_insert(0) += 1;
     if let Ok(mut map) = cache().lock() { map.remove(id); }
     if let Ok(mut map) = last_good().lock() { map.remove(id); }
     if let Ok(mut map) = auth_fails().lock() { map.remove(id); }
@@ -67,6 +116,8 @@ fn last_good() -> &'static Mutex<HashMap<String, ProviderUsage>> {
 }
 
 fn put_good(id: &str, result: ProviderUsage) {
+    let Ok(g) = gens().lock() else { return };
+    if STARTED.with(|s| s.borrow().as_ref().is_some_and(|(i, n)| i == id && *n != g.get(id).copied().unwrap_or(0))) { return; }
     if let Ok(mut map) = last_good().lock() {
         map.insert(id.to_string(), result);
     }
@@ -78,7 +129,7 @@ fn publish_quota(id: &str, mut result: ProviderUsage) -> ProviderUsage {
         result.updated_at_unix = Some(Local::now().timestamp());
     }
     put_good(id, result.clone());
-    put_cache(id, result.clone(), MIN_FETCH_INTERVAL_SECS);
+    put_cache(id, result.clone(), MIN_FETCH_INTERVAL_SECS, false);
     result
 }
 
@@ -107,14 +158,14 @@ fn degrade(id: &str, failure: ProviderUsage, backoff_secs: i64) -> ProviderUsage
     }
 
     if transient {
-        if let Ok(map) = last_good().lock() {
-            if let Some(good) = map.get(id).cloned() {
-                put_cache(id, good.clone(), backoff);
-                return good;
-            }
+        // Clone out and drop the lock first, put_cache takes `gens` and that must come before last_good.
+        let good = last_good().lock().ok().and_then(|m| m.get(id).cloned());
+        if let Some(good) = good {
+            put_cache(id, good.clone(), backoff, true);
+            return good;
         }
     }
-    put_cache(id, failure.clone(), backoff);
+    put_cache(id, failure.clone(), backoff, true);
     failure
 }
 
@@ -163,15 +214,32 @@ pub struct ProviderUsage {
 const CLAUDE_USAGE: &str = "https://api.anthropic.com/api/oauth/usage";
 const CLAUDE_BETA: &str = "oauth-2025-04-20";
 
+/// How long a Keychain lookup may take before it is abandoned. A lookup that
+/// raises a prompt nobody answers would otherwise hold its thread, and every
+/// caller queued behind it, for good.
+const KEYCHAIN_TIMEOUT_SECS: u64 = 10;
+
 fn read_keychain(service: &str) -> Result<String, String> {
-    let out = Command::new("security")
+    let mut child = Command::new("security")
         .args(["find-generic-password", "-s", service, "-w"])
-        .output()
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn()
         .map_err(|e| format!("security cmd: {e}"))?;
-    if !out.status.success() {
+    // Drained on its own thread, so a large credential cannot fill the pipe and stall the exit.
+    let mut stdout = child.stdout.take().ok_or("security: no stdout")?;
+    let reader = std::thread::spawn(move || { let mut out = String::new(); let _ = std::io::Read::read_to_string(&mut stdout, &mut out); out });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(KEYCHAIN_TIMEOUT_SECS);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => { let _ = child.kill(); let _ = child.wait(); return Err("keychain timeout".into()); }
+        }
+    };
+    if !status.success() {
         return Err("no_credentials".into());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(reader.join().unwrap_or_default().trim().to_string())
 }
 
 fn iso_to_unix(s: &str) -> Option<i64> {
@@ -234,6 +302,7 @@ fn fetch_claude() -> ProviderUsage {
     };
 
     let resp = ureq::get(CLAUDE_USAGE)
+        .timeout(std::time::Duration::from_secs(15))
         .set("Authorization", &format!("Bearer {token}"))
         .set("anthropic-beta", CLAUDE_BETA)
         .set("User-Agent", USER_AGENT)
@@ -322,6 +391,7 @@ fn fetch_codex() -> ProviderUsage {
     let account_id = auth["tokens"]["account_id"].as_str().unwrap_or("").to_string();
 
     let resp = ureq::get(CODEX_USAGE)
+        .timeout(std::time::Duration::from_secs(15))
         .set("Authorization", &format!("Bearer {token}"))
         .set("ChatGPT-Account-ID", &account_id)
         .set("User-Agent", USER_AGENT)
@@ -384,6 +454,7 @@ fn fetch_glm() -> ProviderUsage {
     };
 
     let resp = ureq::get(GLM_QUOTA)
+        .timeout(std::time::Duration::from_secs(15))
         .set("Authorization", &token)
         .set("Accept-Language", "en-US,en")
         .set("Content-Type", "application/json")
@@ -494,10 +565,8 @@ fn ag_endpoints() -> Vec<(u16, String)> {
 }
 
 fn fetch_antigravity(force: bool) -> ProviderUsage {
-    // Settings and the popover can fetch concurrently before either caches a result.
-    static FETCH: Mutex<()> = Mutex::new(());
-    let _guard = FETCH.lock().unwrap_or_else(|e| e.into_inner());
-    if force { invalidate("antigravity"); }
+    // fetch_one's per provider slot already keeps callers from overlapping here.
+    if force { invalidate("antigravity"); begin("antigravity"); }
     if let Some(c) = cached("antigravity") { return c; }
 
     let mut u = ProviderUsage {
@@ -547,7 +616,7 @@ fn fetch_antigravity(force: bool) -> ProviderUsage {
 fn cache_ag_failure(failure: ProviderUsage, backoff_secs: i64) -> ProviderUsage {
     // Once both sources fail, do not present the last reading as live quota.
     if let Ok(mut map) = last_good().lock() { map.remove("antigravity"); }
-    put_cache("antigravity", failure.clone(), backoff_secs);
+    put_cache("antigravity", failure.clone(), backoff_secs, true);
     failure
 }
 
@@ -717,9 +786,14 @@ fn keychain_service(provider: &str) -> String {
 }
 
 /// Whether a key is stored, never the key itself: secrets only travel inward.
+fn provider_key_exists(provider: &str) -> bool {
+    read_keychain(&keychain_service(provider)).map(|k| !k.is_empty()).unwrap_or(false)
+}
+
+/// Async and off the main thread, so a Keychain prompt nobody answered cannot freeze the window.
 #[tauri::command]
-pub fn has_provider_key(provider: String) -> bool {
-    read_keychain(&keychain_service(&provider)).map(|k| !k.is_empty()).unwrap_or(false)
+pub async fn has_provider_key(provider: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || provider_key_exists(&provider)).await.unwrap_or(false)
 }
 
 #[tauri::command]
@@ -812,6 +886,45 @@ mod tests {
         );
 
         invalidate("claude");
+    }
+
+    #[test]
+    fn next_due_counts_from_the_reading_and_retries_failures_sooner() {
+        assert_eq!(next_due(1000, 1000, 300, 1060, false), 1300, "a good reading waits the whole interval");
+        assert_eq!(next_due(1005, 1000, 60, 1060, false), 1060, "a cache hit does not restart the interval");
+        assert_eq!(next_due(1000, 1000, 30, 1060, false), 1060, "never lands on a cache hit");
+        assert_eq!(next_due(1000, 1000, 300, 1060, true), 1060, "a failure retries at its own backoff");
+        assert_eq!(next_due(1000, 1000, 300, 1010, true), 1030, "but not sooner than 30 seconds");
+    }
+
+    #[test]
+    fn a_fetch_started_before_invalidate_cannot_write_back() {
+        // Own provider id, so the tests that use the real ids do not race this one.
+        let id = "test-stale";
+        invalidate(id);
+        STARTED.with(|s| *s.borrow_mut() = Some((id.to_string(), gen_of(id))));
+        invalidate(id); // the user removed the key while the request was in flight
+        put_good(id, usage(id, "ok", 42.0));
+        put_cache(id, usage(id, "ok", 42.0), 60, false);
+        STARTED.with(|s| *s.borrow_mut() = None);
+
+        assert!(latest(id).is_none() && last_good().lock().unwrap().get(id).is_none(), "the stale result must be dropped");
+        invalidate(id);
+    }
+
+    #[test]
+    fn cached_read_prefers_a_newer_failure_over_an_older_good_reading() {
+        invalidate("glm");
+        put_good("glm", usage("glm", "ok", 42.0));
+        // A failure past the sign-in grace sits in the cache with its TTL already spent.
+        if let Ok(mut m) = cache().lock() {
+            m.insert("glm".into(), Cached { result: usage("glm", "auth_failed", 0.0), valid_until_unix: 0, failed: true, at: 0 });
+        }
+
+        let res = get_cached_providers(vec!["glm".into()]);
+
+        assert_eq!(res.providers[0].auth_state, "auth_failed", "a retry deadline must not bring the old quota back");
+        invalidate("glm");
     }
 
     #[test]
@@ -1019,11 +1132,11 @@ mod tests {
         let secret = "round-trip-canary";
 
         set_provider_key(provider.clone(), secret.into()).expect("write key");
-        assert!(has_provider_key(provider.clone()), "key should be stored");
+        assert!(provider_key_exists(&provider), "key should be stored");
         assert_eq!(read_keychain(&keychain_service(&provider)).unwrap(), secret);
 
         clear_provider_key(provider.clone()).expect("remove key");
-        assert!(!has_provider_key(provider), "key should be gone");
+        assert!(!provider_key_exists(&provider), "key should be gone");
     }
 }
 
@@ -1048,6 +1161,69 @@ pub async fn get_providers(enabled: Vec<String>) -> Result<ProvidersResponse, St
         .await.map_err(|e| e.to_string())
 }
 
+/// A row for a provider whose first fetch is still stuck, so it keeps its place
+/// (and its key editor) instead of vanishing from the response.
+fn busy(id: &str) -> ProviderUsage {
+    let (display_name, short_label) = match id {
+        "claude" => ("Claude Code", "Claude"),
+        "codex" => ("Codex", "Codex"),
+        "glm" => ("GLM", "GLM"),
+        _ => ("Antigravity", "AG"),
+    };
+    ProviderUsage {
+        id: id.into(),
+        display_name: display_name.into(),
+        short_label: short_label.into(),
+        auth_state: "network_error".into(),
+        auth_error: Some("Still checking, the last lookup has not finished".into()),
+        accepts_key: id == "glm",
+        ..Default::default()
+    }
+}
+
+/// One fetch per provider at a time, shared by warmup, the popover and the
+/// background loop. A caller that waits here then finds the cache filled by the
+/// fetch it waited for, so overlapping callers send one request, not several.
+static FLIGHT: [Mutex<()>; PROVIDER_IDS.len()] = [const { Mutex::new(()) }; PROVIDER_IDS.len()];
+
+/// The reading and the generation it was checked against, so a caller can tell
+/// whether the provider was invalidated after that check.
+fn fetch_one(id: &str, force: bool) -> Option<(ProviderUsage, u64)> {
+    let slot = PROVIDER_IDS.iter().position(|p| *p == id)?;
+    // Waits for a fetch already running, but not for long: a stalled lookup (a
+    // Keychain prompt nobody answered) must not freeze every later refresh.
+    let mut waited = 0;
+    let _flight = loop {
+        match FLIGHT[slot].try_lock() {
+            Ok(g) => break g,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            // Gives up rather than start a second lookup beside the stalled one, and
+            // answers with what is already known so the provider keeps its row.
+            // The generation is read first, so a removal after it fails the caller's check.
+            Err(_) if waited >= 20_000 => {
+                let generation = gen_of(id);
+                let known = latest(id).or_else(|| last_good().lock().ok()?.get(id).cloned());
+                return Some((known.unwrap_or_else(|| busy(id)), generation));
+            }
+            Err(_) => { std::thread::sleep(std::time::Duration::from_millis(50)); waited += 50; }
+        }
+    };
+    // Taken after the wait, so a result is judged against invalidations since now, not since queueing.
+    begin(id);
+    let result = match id {
+        "claude" => Some(fetch_claude()),
+        "codex" => Some(fetch_codex()),
+        "glm" => Some(fetch_glm()),
+        "antigravity" => Some(fetch_antigravity(force)),
+        _ => None,
+    };
+    // A result the cache refused must not reach a caller either.
+    let checked = STARTED.with(|s| s.borrow().as_ref().map(|(_, g)| *g));
+    let result = if stale(id) { None } else { result.zip(checked) };
+    STARTED.with(|s| *s.borrow_mut() = None);
+    result
+}
+
 fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
     let want = |id: &str| enabled.iter().any(|e| e == id);
     if force {
@@ -1059,13 +1235,27 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
     // Fetched in parallel: run back to back these take the sum of all three
     // (~1.8s), which is long enough to show an empty popover on a cold start.
     // ponytail: a thread per provider per refresh, a pool only if this grows.
-    let mut handles: Vec<std::thread::JoinHandle<ProviderUsage>> = Vec::new();
-    if want("claude") { handles.push(std::thread::spawn(fetch_claude)); }
-    if want("codex") { handles.push(std::thread::spawn(fetch_codex)); }
-    if want("glm") { handles.push(std::thread::spawn(fetch_glm)); }
-    if want("antigravity") { handles.push(std::thread::spawn(move || fetch_antigravity(force))); }
+    let handles: Vec<(&str, std::thread::JoinHandle<Option<(ProviderUsage, u64)>>)> = PROVIDER_IDS.iter()
+        .filter(|id| want(id))
+        .map(|id| (*id, std::thread::spawn(move || fetch_one(id, force))))
+        .collect();
 
-    let providers: Vec<ProviderUsage> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+    // Wait for every provider first, then drop any invalidated since its own fetch
+    // finished (a key removed in Settings while slower ones ran), so the response
+    // cannot report it as connected.
+    let done: Vec<(&str, Option<(ProviderUsage, u64)>)> = handles.into_iter()
+        .filter_map(|(id, h)| h.join().ok().map(|r| (id, r)))
+        .collect();
+    // A timeout placeholder gives way to anything newer in the cache. That read
+    // comes before the generation check, so a key removed after it still fails the check.
+    let providers: Vec<ProviderUsage> = done.into_iter()
+        .filter_map(|(id, r)| r.map(|(u, g)| {
+            let u = if u.auth_state == "network_error" { latest(id).unwrap_or(u) } else { u };
+            (id, u, g)
+        }))
+        .filter(|(id, _, g)| gen_of(id) == *g)
+        .map(|(_, u, _)| u)
+        .collect();
 
     ProvidersResponse::from_readings(providers)
 }
@@ -1078,10 +1268,11 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
 /// provider took. The numbers are usually already sitting in memory by then,
 /// put there by `warm_cache` at launch, they just had no way to reach the UI.
 ///
-/// Falls back to `last_good` when the TTL cache has expired: a reading a few
-/// minutes old renders instantly and is replaced by the live refresh a moment
-/// later, which beats a blank panel. Providers with nothing known are omitted
-/// rather than faked, so the row appears when it has something to say.
+/// Shows the newest cached result even when its TTL has run out, so a retry
+/// deadline never decides what is on screen. It falls back to `last_good` only
+/// when nothing was cached, which beats a blank panel. Providers with nothing
+/// known are omitted rather than faked, so the row appears when it has something
+/// to say.
 #[tauri::command]
 pub fn get_cached_providers(enabled: Vec<String>) -> ProvidersResponse {
     let want = |id: &str| enabled.iter().any(|e| e == id);
@@ -1090,7 +1281,7 @@ pub fn get_cached_providers(enabled: Vec<String>) -> ProvidersResponse {
         .iter()
         .filter(|id| want(id))
         .filter_map(|id| {
-            cached(id).or_else(|| last_good().lock().ok()?.get(*id).cloned())
+            latest(id).or_else(|| last_good().lock().ok()?.get(*id).cloned())
         })
         .collect();
 
@@ -1106,6 +1297,78 @@ pub fn get_cached_providers(enabled: Vec<String>) -> ProvidersResponse {
 pub async fn force_refresh_providers(enabled: Vec<String>) -> Result<ProvidersResponse, String> {
     tauri::async_runtime::spawn_blocking(move || fetch_providers(enabled, true))
         .await.map_err(|e| e.to_string())
+}
+
+/// Providers and interval the background loop refreshes, set by the popover.
+static REFRESH_PLAN: Mutex<(Vec<String>, u64)> = Mutex::new((Vec::new(), 60));
+
+/// Per provider scheduling for the background loop. `running` keeps it to one
+/// worker per provider, `due` is the earliest time the next fetch is useful.
+struct Bg { running: bool, due: i64 }
+
+fn bg() -> &'static Mutex<HashMap<String, Bg>> {
+    static B: OnceLock<Mutex<HashMap<String, Bg>>> = OnceLock::new();
+    B.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A good reading waits a full interval counted from when its fetch finished, so
+/// a cache hit on a fetch made a moment ago does not restart the interval, and
+/// never less than the cache TTL, so a tick cannot land on a cache hit. A failure
+/// retries at its own backoff, not sooner than 30 seconds.
+fn next_due(now: i64, at: i64, secs: u64, expiry: i64, failed: bool) -> i64 {
+    if failed { expiry.max(now + 30) } else { (at + secs as i64).max(expiry) }
+}
+
+#[tauri::command]
+pub fn set_refresh_plan(enabled: Vec<String>, secs: u64) {
+    if let Ok(mut plan) = REFRESH_PLAN.lock() { *plan = (enabled, secs.max(30)); }
+    // A changed plan applies at once, so a shorter interval is not held back by an old deadline.
+    if let Ok(mut map) = bg().lock() { for b in map.values_mut() { b.due = 0; } }
+}
+
+/// Keeps the cache fresh while the popover is hidden. The popover's own timer
+/// lives in its web view, which macOS slows or stops once the window is hidden
+/// (it hides on focus loss), so without this the numbers go stale the moment
+/// the popover closes. Each provider has its own schedule and at most one
+/// worker, so one slow provider never holds back or piles up behind the others.
+pub fn start_background_refresh(app: tauri::AppHandle) {
+    use tauri::Emitter;
+    // Until the popover says otherwise, refresh what warm_cache fetches, so a
+    // popover that has not loaded yet (it starts hidden) still gets fresh data.
+    set_refresh_plan(PROVIDER_IDS.iter().filter(|id| **id != "antigravity").map(|id| (*id).to_string()).collect(), 60);
+    std::thread::spawn(move || loop {
+        // Short ticks so a change of interval or provider list applies at once.
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let enabled = REFRESH_PLAN.lock().map(|p| p.0.clone()).unwrap_or_default();
+        let now = Local::now().timestamp();
+        for id in enabled {
+            let go = bg().lock().map(|mut m| {
+                let b = m.entry(id.clone()).or_insert(Bg { running: false, due: 0 });
+                if b.running || now < b.due { return false; }
+                b.running = true;
+                true
+            }).unwrap_or(false);
+            if !go { continue; }
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(|| fetch_one(&id, false));
+                let panicked = outcome.is_err();
+                let res = outcome.ok().flatten();
+                let now = Local::now().timestamp();
+                let (expiry, failed, at) = cache_state(&id);
+                // No result means a refused stale one (the cache then holds a newer entry
+                // whose own flag is right), unless the fetch panicked or the id is unknown.
+                let failed = failed || panicked || at == 0 || (res.is_none() && expiry == 0);
+                // The plan is read under the same lock as the write, so a setting
+                // changed meanwhile either applies here or resets this deadline after.
+                if let Ok(mut m) = bg().lock() {
+                    let secs = REFRESH_PLAN.lock().map(|p| p.1).unwrap_or(60);
+                    m.insert(id.clone(), Bg { running: false, due: next_due(now, at, secs, expiry, failed) });
+                }
+                if res.is_some() { let _ = app.emit("providers-updated", ()); }
+            });
+        }
+    });
 }
 
 /// Populate the cache at launch so the first click renders from a warm cache.
