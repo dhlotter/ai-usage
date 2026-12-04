@@ -214,15 +214,31 @@ pub struct ProviderUsage {
 const CLAUDE_USAGE: &str = "https://api.anthropic.com/api/oauth/usage";
 const CLAUDE_BETA: &str = "oauth-2025-04-20";
 
+/// How long a Keychain lookup may take before it is abandoned. A lookup that
+/// raises a prompt nobody answers would otherwise hold its thread, and every
+/// caller queued behind it, for good.
+const KEYCHAIN_TIMEOUT_SECS: u64 = 10;
+
 fn read_keychain(service: &str) -> Result<String, String> {
-    let out = Command::new("security")
+    let mut child = Command::new("security")
         .args(["find-generic-password", "-s", service, "-w"])
-        .output()
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn()
         .map_err(|e| format!("security cmd: {e}"))?;
-    if !out.status.success() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(KEYCHAIN_TIMEOUT_SECS);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => { let _ = child.kill(); let _ = child.wait(); return Err("keychain timeout".into()); }
+        }
+    };
+    if !status.success() {
         return Err("no_credentials".into());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() { let _ = std::io::Read::read_to_string(&mut stdout, &mut out); }
+    Ok(out.trim().to_string())
 }
 
 fn iso_to_unix(s: &str) -> Option<i64> {

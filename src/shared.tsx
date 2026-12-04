@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 
@@ -283,19 +283,27 @@ export function ApiKeyRow({ provider, onSaved }: { provider: string; onSaved: ()
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Set once a save or remove has decided the state, so a late answer from the
+  // first check cannot overwrite it.
+  const decided = useRef(false);
+
   useEffect(() => {
-    invoke<boolean>('has_provider_key', { provider }).then(setStored).catch(() => setStored(false));
+    let live = true;
+    decided.current = false;
+    invoke<boolean>('has_provider_key', { provider })
+      .then(v => { if (live && !decided.current) setStored(v); })
+      .catch(() => { if (live && !decided.current) setStored(false); });
     // A Keychain lookup that is blocked must not hide the editor. Show it after a
     // moment, and the answer replaces it if it arrives.
-    const t = setTimeout(() => setStored(prev => prev ?? false), 3000);
-    return () => clearTimeout(t);
+    const t = setTimeout(() => { if (live) setStored(prev => prev ?? false); }, 3000);
+    return () => { live = false; clearTimeout(t); };
   }, [provider]);
 
   const save = async () => {
     setBusy(true); setError(null);
     try {
       await invoke('set_provider_key', { provider, key: value });
-      setValue(''); setStored(true); onSaved();
+      decided.current = true; setValue(''); setStored(true); onSaved();
     } catch (e) { setError(String(e)); }
     setBusy(false);
   };
@@ -304,7 +312,7 @@ export function ApiKeyRow({ provider, onSaved }: { provider: string; onSaved: ()
     setBusy(true); setError(null);
     try {
       await invoke('clear_provider_key', { provider });
-      setStored(false); onSaved();
+      decided.current = true; setStored(false); onSaved();
     } catch (e) { setError(String(e)); }
     setBusy(false);
   };
