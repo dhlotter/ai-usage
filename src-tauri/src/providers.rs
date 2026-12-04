@@ -225,6 +225,9 @@ fn read_keychain(service: &str) -> Result<String, String> {
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("security cmd: {e}"))?;
+    // Drained on its own thread, so a large credential cannot fill the pipe and stall the exit.
+    let mut stdout = child.stdout.take().ok_or("security: no stdout")?;
+    let reader = std::thread::spawn(move || { let mut out = String::new(); let _ = std::io::Read::read_to_string(&mut stdout, &mut out); out });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(KEYCHAIN_TIMEOUT_SECS);
     let status = loop {
         match child.try_wait() {
@@ -236,9 +239,7 @@ fn read_keychain(service: &str) -> Result<String, String> {
     if !status.success() {
         return Err("no_credentials".into());
     }
-    let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() { let _ = std::io::Read::read_to_string(&mut stdout, &mut out); }
-    Ok(out.trim().to_string())
+    Ok(reader.join().unwrap_or_default().trim().to_string())
 }
 
 fn iso_to_unix(s: &str) -> Option<i64> {
