@@ -21,8 +21,6 @@ export interface ProviderUsage {
   auth_state: 'ok' | 'no_credentials' | 'auth_failed' | 'network_error' | 'not_running' | 'not_implemented' | 'rate_limited';
   auth_error: string | null;
   accepts_key: boolean;
-  /** Set when the reading has windows; a failure carries none. */
-  updated_at_unix?: number | null;
 }
 
 export interface ProvidersResponse {

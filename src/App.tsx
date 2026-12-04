@@ -142,42 +142,34 @@ export default function App() {
     invoke('set_refresh_plan', { enabled: enabledKey.split(',').filter(Boolean), secs: settings.refreshSecs }).catch(() => {});
   }, [enabledKey, settings.refreshSecs]);
 
-  // Keeps each provider's newest reading and drops providers that are switched
-  // off, so a slow background sweep can never overwrite a fresher foreground one.
+  // The Rust cache is the one source of truth. A background fetch or a focus
+  // only repaints from it, so ordering and failure handling stay in one place.
   const enabledRef = useRef(enabledKey);
   enabledRef.current = enabledKey;
-  const mergeReadings = useCallback((incoming: ProvidersResponse) => {
-    setData(prev => {
-      const enabled = enabledRef.current.split(',').filter(Boolean);
-      const byId = new Map((prev?.providers ?? []).map(p => [p.id, p]));
-      for (const p of incoming.providers) {
-        if (!enabled.includes(p.id)) continue;
-        const old = byId.get(p.id);
-        // A failure has no timestamp of its own, so it counts as arriving now.
-        const now = Math.floor(Date.now() / 1000);
-        if (!old || (p.updated_at_unix ?? now) >= (old.updated_at_unix ?? 0)) byId.set(p.id, p);
-      }
-      return {
-        providers: [...byId.values()],
-        updated_at_unix: Math.max(prev?.updated_at_unix ?? 0, incoming.updated_at_unix ?? 0) || null,
-      };
-    });
+  const pullCached = useCallback(async () => {
+    const id = requestId.current;
+    const enabled = enabledRef.current.split(',').filter(Boolean);
+    try {
+      const cached = await invoke<ProvidersResponse>('get_cached_providers', { enabled });
+      // Skip an empty cache, a foreground request that started meanwhile, and a manual refresh.
+      if (cached.providers.length === 0 || id !== requestId.current || manualRefresh.current) return;
+      setData(prev => ({
+        providers: [
+          ...(prev?.providers ?? []).filter(p => enabled.includes(p.id)).map(p => cached.providers.find(c => c.id === p.id) ?? p),
+          ...cached.providers.filter(c => !(prev?.providers ?? []).some(p => p.id === c.id)),
+        ],
+        updated_at_unix: cached.updated_at_unix ?? prev?.updated_at_unix ?? null,
+      }));
+    } catch { /* the cache read is best effort */ }
   }, []);
 
   useEffect(() => {
-    const off = listen<ProvidersResponse>('providers-updated', e => {
-      if (!manualRefresh.current) mergeReadings(e.payload);
-    });
+    const off = listen('providers-updated', () => { void pullCached(); });
     // Showing the popover repaints from the cache the background loop kept warm,
     // without a fetch of its own.
-    const onFocus = () => {
-      if (manualRefresh.current) return;
-      invoke<ProvidersResponse>('get_cached_providers', { enabled: enabledRef.current.split(',').filter(Boolean) })
-        .then(mergeReadings).catch(() => {});
-    };
-    window.addEventListener('focus', onFocus);
-    return () => { void off.then(f => f()); window.removeEventListener('focus', onFocus); };
-  }, [mergeReadings]);
+    window.addEventListener('focus', pullCached);
+    return () => { void off.then(f => f()); window.removeEventListener('focus', pullCached); };
+  }, [pullCached]);
 
   const nowSec = Math.floor(Date.now() / 1000);
 

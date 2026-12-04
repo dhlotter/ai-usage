@@ -1032,7 +1032,7 @@ mod tests {
 
 // ── Public command ──────────────────────────────────────────────────
 
-#[derive(Serialize, Deserialize, Debug, Default, Clone)]
+#[derive(Serialize, Deserialize, Debug, Default)]
 pub struct ProvidersResponse {
     pub providers: Vec<ProviderUsage>,
     pub updated_at_unix: Option<i64>,
@@ -1051,6 +1051,16 @@ pub async fn get_providers(enabled: Vec<String>) -> Result<ProvidersResponse, St
         .await.map_err(|e| e.to_string())
 }
 
+fn fetch_one(id: &str, force: bool) -> Option<ProviderUsage> {
+    match id {
+        "claude" => Some(fetch_claude()),
+        "codex" => Some(fetch_codex()),
+        "glm" => Some(fetch_glm()),
+        "antigravity" => Some(fetch_antigravity(force)),
+        _ => None,
+    }
+}
+
 fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
     let want = |id: &str| enabled.iter().any(|e| e == id);
     if force {
@@ -1062,13 +1072,12 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
     // Fetched in parallel: run back to back these take the sum of all three
     // (~1.8s), which is long enough to show an empty popover on a cold start.
     // ponytail: a thread per provider per refresh, a pool only if this grows.
-    let mut handles: Vec<std::thread::JoinHandle<ProviderUsage>> = Vec::new();
-    if want("claude") { handles.push(std::thread::spawn(fetch_claude)); }
-    if want("codex") { handles.push(std::thread::spawn(fetch_codex)); }
-    if want("glm") { handles.push(std::thread::spawn(fetch_glm)); }
-    if want("antigravity") { handles.push(std::thread::spawn(move || fetch_antigravity(force))); }
+    let handles: Vec<std::thread::JoinHandle<Option<ProviderUsage>>> = PROVIDER_IDS.iter()
+        .filter(|id| want(id))
+        .map(|id| std::thread::spawn(move || fetch_one(id, force)))
+        .collect();
 
-    let providers: Vec<ProviderUsage> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+    let providers: Vec<ProviderUsage> = handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect();
 
     ProvidersResponse::from_readings(providers)
 }
@@ -1122,7 +1131,8 @@ pub fn set_refresh_plan(enabled: Vec<String>, secs: u64) {
 /// Keeps the cache fresh while the popover is hidden. The popover's own timer
 /// lives in its web view, which macOS slows or stops once the window is hidden
 /// (it hides on focus loss), so without this the numbers go stale the moment
-/// the popover closes. Emits the result so a live popover and the tray update.
+/// the popover closes. Each provider is fetched on its own thread and announces
+/// itself when done, so one slow provider never holds back the others.
 pub fn start_background_refresh(app: tauri::AppHandle) {
     use tauri::Emitter;
     // Until the popover says otherwise, refresh what warm_cache fetches, so a
@@ -1134,12 +1144,15 @@ pub fn start_background_refresh(app: tauri::AppHandle) {
             // Short ticks so a change of interval or provider list applies at once.
             std::thread::sleep(std::time::Duration::from_secs(5));
             let (enabled, secs) = REFRESH_PLAN.lock().map(|p| p.clone()).unwrap_or_default();
-            // Counted from the end of the last sweep, and longer than the cache TTL
-            // plus the slowest provider, so a sweep never lands on a cache hit.
-            if enabled.is_empty() || last.elapsed().as_secs() < secs.max(MIN_FETCH_INTERVAL_SECS as u64 + 20) { continue; }
-            let response = fetch_providers(enabled, false);
+            if enabled.is_empty() || last.elapsed().as_secs() < secs { continue; }
             last = std::time::Instant::now();
-            let _ = app.emit("providers-updated", response);
+            // A provider still inside its cache TTL or backoff answers from cache.
+            for id in enabled {
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    if fetch_one(&id, false).is_some() { let _ = app.emit("providers-updated", ()); }
+                });
+            }
         }
     });
 }
