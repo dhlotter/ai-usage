@@ -1139,6 +1139,26 @@ pub async fn get_providers(enabled: Vec<String>) -> Result<ProvidersResponse, St
         .await.map_err(|e| e.to_string())
 }
 
+/// A row for a provider whose first fetch is still stuck, so it keeps its place
+/// (and its key editor) instead of vanishing from the response.
+fn busy(id: &str) -> ProviderUsage {
+    let (display_name, short_label) = match id {
+        "claude" => ("Claude Code", "Claude"),
+        "codex" => ("Codex", "Codex"),
+        "glm" => ("GLM", "GLM"),
+        _ => ("Antigravity", "AG"),
+    };
+    ProviderUsage {
+        id: id.into(),
+        display_name: display_name.into(),
+        short_label: short_label.into(),
+        auth_state: "network_error".into(),
+        auth_error: Some("Still checking, the last lookup has not finished".into()),
+        accepts_key: id == "glm",
+        ..Default::default()
+    }
+}
+
 /// One fetch per provider at a time, shared by warmup, the popover and the
 /// background loop. A caller that waits here then finds the cache filled by the
 /// fetch it waited for, so overlapping callers send one request, not several.
@@ -1157,9 +1177,11 @@ fn fetch_one(id: &str, force: bool) -> Option<(ProviderUsage, u64)> {
             Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
             // Gives up rather than start a second lookup beside the stalled one, and
             // answers with what is already known so the provider keeps its row.
+            // The generation is read first, so a removal after it fails the caller's check.
             Err(_) if waited >= 20_000 => {
+                let generation = gen_of(id);
                 let known = latest(id).or_else(|| last_good().lock().ok()?.get(id).cloned());
-                return known.map(|u| (u, gen_of(id)));
+                return Some((known.unwrap_or_else(|| busy(id)), generation));
             }
             Err(_) => { std::thread::sleep(std::time::Duration::from_millis(50)); waited += 50; }
         }
@@ -1307,7 +1329,7 @@ pub fn start_background_refresh(app: tauri::AppHandle) {
                 let (expiry, failed, at) = cache_state(&id);
                 // No result means a refused stale one (the cache then holds a newer entry
                 // whose own flag is right), unless the fetch panicked or the id is unknown.
-                let failed = failed || panicked || (res.is_none() && expiry == 0);
+                let failed = failed || panicked || at == 0 || (res.is_none() && expiry == 0);
                 // The plan is read under the same lock as the write, so a setting
                 // changed meanwhile either applies here or resets this deadline after.
                 if let Ok(mut m) = bg().lock() {
