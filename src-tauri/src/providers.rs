@@ -1155,8 +1155,12 @@ fn fetch_one(id: &str, force: bool) -> Option<(ProviderUsage, u64)> {
         match FLIGHT[slot].try_lock() {
             Ok(g) => break g,
             Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
-            // Gives up rather than start a second lookup beside the stalled one.
-            Err(_) if waited >= 20_000 => return None,
+            // Gives up rather than start a second lookup beside the stalled one, and
+            // answers with what is already known so the provider keeps its row.
+            Err(_) if waited >= 20_000 => {
+                let known = latest(id).or_else(|| last_good().lock().ok()?.get(id).cloned());
+                return known.map(|u| (u, gen_of(id)));
+            }
             Err(_) => { std::thread::sleep(std::time::Duration::from_millis(50)); waited += 50; }
         }
     };
