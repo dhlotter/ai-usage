@@ -1226,6 +1226,9 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
         .collect();
     let providers: Vec<ProviderUsage> = done.into_iter()
         .filter_map(|(id, r)| r.filter(|(_, g)| gen_of(id) == *g).map(|(u, _)| u))
+        // A fetch that finished while the slower providers ran may have cached
+        // something newer than a timeout placeholder, so prefer the cache.
+        .map(|u| if u.auth_state == "network_error" { latest(&u.id).unwrap_or(u) } else { u })
         .collect();
 
     ProvidersResponse::from_readings(providers)

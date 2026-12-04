@@ -11,7 +11,7 @@ const { version } = JSON.parse(readFileSync(new URL('./package.json', import.met
 // Installer releases can change without a new Mac build.
 export const appVersion = '0.2.8';
 const asset = `https://github.com/dhlotter/ai-usage/releases/download/v${appVersion}/AI.Usage_${appVersion}_universal.dmg`;
-const sha256 = '056fbbdab3b99c52d238ea7653c9d2eac60d22edf655db874ca3ebbda1c65592';
+const sha256 = 'ba59ac3bf4dee05c29e01406f6ffd6eae9a2ec040aca992330f54a5f916bc6fc';
 const app = 'AI Usage.app';
 const bundleId = 'com.dhlotter.ai-usage';
 const run = promisify(execFile);

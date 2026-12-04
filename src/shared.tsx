@@ -285,6 +285,10 @@ export function ApiKeyRow({ provider, onSaved }: { provider: string; onSaved: ()
 
   useEffect(() => {
     invoke<boolean>('has_provider_key', { provider }).then(setStored).catch(() => setStored(false));
+    // A Keychain lookup that is blocked must not hide the editor. Show it after a
+    // moment, and the answer replaces it if it arrives.
+    const t = setTimeout(() => setStored(prev => prev ?? false), 3000);
+    return () => clearTimeout(t);
   }, [provider]);
 
   const save = async () => {
