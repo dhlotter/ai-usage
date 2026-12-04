@@ -1,21 +1,17 @@
 # AI Usage
 
-A small macOS menu bar app showing how much of your AI coding limits you have used.
-One icon, a percentage on hover, a click for the detail. Nothing else.
+A small macOS menu bar app for Claude Code, Codex, GLM, and Antigravity quotas.
+See how much you've used, what's left, and when each limit resets.
 
 [Install AI Usage](#install)
-
-<p align="center">
-  <img src="docs/screenshot.png" alt="The AI Usage popover, showing Claude Code, Codex and GLM usage bars" width="380">
-</p>
 
 ---
 
 ## Why this exists
 
 I was building this for myself when Peter Steinberger released
-[CodexBar](https://github.com/steipete/CodexBar), which does far more: 69
-providers, a bundled CLI, the lot. It is genuinely good and if you want breadth
+[CodexBar](https://github.com/steipete/CodexBar), which supports more
+providers and includes a CLI. It is genuinely good and if you want breadth
 you should use it: `brew install --cask steipete/tap/codexbar`.
 
 I tried it and it was busier than I wanted, so I carried on with mine. This
@@ -29,13 +25,21 @@ smaller version.
 
 ## What it does
 
-- **Menu bar icon** with every provider's usage in the hover tooltip, and an optional countdown next to it
-- **Click for a popover** with a bar per limit window, the used percentage, and a live reset countdown
-- **Settings window** where each provider can be switched on or off, plus general options and an update check
-- **Notifications** when a provider crosses a threshold you choose
-- **Launch at login**
-
-Choose **Used** for a bar that fills towards the limit, or **Remaining** for a bar that drains as you use it. GLM tool calls have a separate bar and do not affect the model quota headline.
+- **Menu bar:** Hover for a quota summary. In **Settings > General > Menu bar**,
+  choose a provider and quota window to show percentage used, percentage
+  remaining, or time until reset. Choose **Icon only** to hide the text.
+- **Popover:** Click the menu bar icon to see quota bars and reset times. Switch
+  between **Used** and **Remaining** in Settings. The header shows the running
+  version and how long ago the newest quota reading was taken. GLM tool calls
+  have their own bar and don't count towards the model quota headline.
+- **Providers:** See connection status, choose which providers to show, and open
+  **Setup** for sign-in instructions, links, or API key controls.
+- **Notifications and startup:** Choose a low quota alert threshold and refresh
+  interval, and decide whether to start at login.
+- **Updates:** In **Settings > General > App**, click **Check for Updates** to
+  compare the running app with the latest stable GitHub release. If one is
+  available, open the release notes or copy the npm command. The app doesn't
+  check in the background or install updates automatically.
 
 ---
 
@@ -43,6 +47,10 @@ Choose **Used** for a bar that fills towards the limit, or **Remaining** for a b
 
 Requires macOS 14 or later and works on both Apple Silicon and Intel. Both
 installers verify the download and install to `/Applications` by default.
+
+The features above describe the code on `main`. See [GitHub Releases](../../releases)
+for what's available to download. The npm installer uses the app release its
+published package was built to install, which may lag behind GitHub Releases.
 
 ### 1. npm (recommended for installs and updates)
 
@@ -100,17 +108,6 @@ only to AI Usage. Once it opens, look for its icon in the menu bar. See
 If macOS says the app is damaged or will harm your Mac, stop there and do not
 override the warning.
 
-### Already installed?
-
-**Settings > General > App** shows the version you are running. Click
-**Check for Updates** to compare it with the latest stable GitHub release. If an
-update is available, you can open the release page or copy the npm command.
-The app does not check in the background or install updates automatically.
-
-In **Settings > General > Menu bar**, choose a provider and what to show. A
-quota window can show percentage used, percentage remaining, or time until its
-reset. Choose **Icon only** to hide the text. The popover still opens on click.
-
 ### Direct download
 
 Download the `.dmg` from [GitHub Releases](../../releases), open it, and drag
@@ -148,7 +145,7 @@ the process list. Credential handling is all in
 | Provider | Source | Credential | Windows shown |
 |---|---|---|---|
 | **Claude Code** | `api.anthropic.com/api/oauth/usage` | Keychain item Claude Code wrote (`Claude Code-credentials`) | 5-hour, weekly |
-| **Codex** | `chatgpt.com/backend-api/wham/usage` | `~/.codex/auth.json` | 5-hour, weekly |
+| **Codex** | `chatgpt.com/backend-api/wham/usage` | `~/.codex/auth.json` | Windows reported for the account |
 | **GLM** | `api.z.ai/api/monitor/usage/quota/limit` | Your Z.ai API key, in Settings | 5-hour model quota, separate tool calls |
 | **Antigravity** | Desktop app or editor hub, with `agy` CLI fallback | Sign in through Antigravity or `agy` | Quota windows reported by Antigravity |
 
@@ -204,10 +201,11 @@ npm install
 npm run tauri dev
 ```
 
-Run the tests:
+Run the full local check from the repository root. It checks TypeScript and runs
+the quota, npm installer, and Rust tests.
 
 ```bash
-cd src-tauri && cargo test
+scripts/prepush
 ```
 
 Build a universal release:
@@ -228,13 +226,12 @@ to GitHub alone does not change what `npx` installs.
 
 ## Notes
 
-- Fetches run in parallel and start at launch rather than waiting for the webview.
-  The popover also paints from the cache while the live fetch is still running, so
-  rows fill in one at a time instead of the panel sitting blank until the slowest
-  provider returns.
-- Results are cached for 60s, with a 60s backoff on errors and a longer one when
-  rate limited. Saving or clearing an API key clears that provider's cache so a
-  correct key takes effect immediately.
+- Quota fetches run in parallel. The popover can display cached readings while
+  it waits for new ones. AI Usage checks Antigravity only after loading provider
+  settings.
+- The regular refresh respects caching and retry delays. Click **Refresh** in
+  the popover to request fresh readings. Saving or clearing an API key clears
+  that provider's cache.
 - The tray icon is a template image, so macOS tints it for light and dark menu bars.
 
 ---
