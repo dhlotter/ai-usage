@@ -548,9 +548,7 @@ fn ag_endpoints() -> Vec<(u16, String)> {
 }
 
 fn fetch_antigravity(force: bool) -> ProviderUsage {
-    // Settings and the popover can fetch concurrently before either caches a result.
-    static FETCH: Mutex<()> = Mutex::new(());
-    let _guard = FETCH.lock().unwrap_or_else(|e| e.into_inner());
+    // fetch_one's per provider slot already keeps callers from overlapping here.
     if force { invalidate("antigravity"); begin("antigravity"); }
     if let Some(c) = cached("antigravity") { return c; }
 
@@ -1146,16 +1144,19 @@ pub async fn get_providers(enabled: Vec<String>) -> Result<ProvidersResponse, St
 /// fetch it waited for, so overlapping callers send one request, not several.
 static FLIGHT: [Mutex<()>; PROVIDER_IDS.len()] = [const { Mutex::new(()) }; PROVIDER_IDS.len()];
 
-fn fetch_one(id: &str, force: bool) -> Option<ProviderUsage> {
+/// The reading and the generation it was checked against, so a caller can tell
+/// whether the provider was invalidated after that check.
+fn fetch_one(id: &str, force: bool) -> Option<(ProviderUsage, u64)> {
     let slot = PROVIDER_IDS.iter().position(|p| *p == id)?;
     // Waits for a fetch already running, but not for long: a stalled lookup (a
     // Keychain prompt nobody answered) must not freeze every later refresh.
     let mut waited = 0;
     let _flight = loop {
         match FLIGHT[slot].try_lock() {
-            Ok(g) => break Some(g),
-            Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
-            Err(_) if waited >= 20_000 => break None,
+            Ok(g) => break g,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            // Gives up rather than start a second lookup beside the stalled one.
+            Err(_) if waited >= 20_000 => return None,
             Err(_) => { std::thread::sleep(std::time::Duration::from_millis(50)); waited += 50; }
         }
     };
@@ -1169,7 +1170,8 @@ fn fetch_one(id: &str, force: bool) -> Option<ProviderUsage> {
         _ => None,
     };
     // A result the cache refused must not reach a caller either.
-    let result = if stale(id) { None } else { result };
+    let checked = STARTED.with(|s| s.borrow().as_ref().map(|(_, g)| *g));
+    let result = if stale(id) { None } else { result.zip(checked) };
     STARTED.with(|s| *s.borrow_mut() = None);
     result
 }
@@ -1185,19 +1187,19 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
     // Fetched in parallel: run back to back these take the sum of all three
     // (~1.8s), which is long enough to show an empty popover on a cold start.
     // ponytail: a thread per provider per refresh, a pool only if this grows.
-    let handles: Vec<(&str, std::thread::JoinHandle<(Option<ProviderUsage>, u64)>)> = PROVIDER_IDS.iter()
+    let handles: Vec<(&str, std::thread::JoinHandle<Option<(ProviderUsage, u64)>>)> = PROVIDER_IDS.iter()
         .filter(|id| want(id))
-        .map(|id| (*id, std::thread::spawn(move || { let r = fetch_one(id, force); (r, gen_of(id)) })))
+        .map(|id| (*id, std::thread::spawn(move || fetch_one(id, force))))
         .collect();
 
     // Wait for every provider first, then drop any invalidated since its own fetch
     // finished (a key removed in Settings while slower ones ran), so the response
     // cannot report it as connected.
-    let done: Vec<(&str, Option<ProviderUsage>, u64)> = handles.into_iter()
-        .filter_map(|(id, h)| h.join().ok().map(|(r, g)| (id, r, g)))
+    let done: Vec<(&str, Option<(ProviderUsage, u64)>)> = handles.into_iter()
+        .filter_map(|(id, h)| h.join().ok().map(|r| (id, r)))
         .collect();
     let providers: Vec<ProviderUsage> = done.into_iter()
-        .filter_map(|(id, r, g)| r.filter(|_| gen_of(id) == g))
+        .filter_map(|(id, r)| r.filter(|(_, g)| gen_of(id) == *g).map(|(u, _)| u))
         .collect();
 
     ProvidersResponse::from_readings(providers)
