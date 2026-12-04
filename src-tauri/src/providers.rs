@@ -1148,7 +1148,17 @@ static FLIGHT: [Mutex<()>; PROVIDER_IDS.len()] = [const { Mutex::new(()) }; PROV
 
 fn fetch_one(id: &str, force: bool) -> Option<ProviderUsage> {
     let slot = PROVIDER_IDS.iter().position(|p| *p == id)?;
-    let _flight = FLIGHT[slot].lock().unwrap_or_else(|e| e.into_inner());
+    // Waits for a fetch already running, but not for long: a stalled lookup (a
+    // Keychain prompt nobody answered) must not freeze every later refresh.
+    let mut waited = 0;
+    let _flight = loop {
+        match FLIGHT[slot].try_lock() {
+            Ok(g) => break Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+            Err(_) if waited >= 20_000 => break None,
+            Err(_) => { std::thread::sleep(std::time::Duration::from_millis(50)); waited += 50; }
+        }
+    };
     // Taken after the wait, so a result is judged against invalidations since now, not since queueing.
     begin(id);
     let result = match id {
@@ -1175,15 +1185,19 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
     // Fetched in parallel: run back to back these take the sum of all three
     // (~1.8s), which is long enough to show an empty popover on a cold start.
     // ponytail: a thread per provider per refresh, a pool only if this grows.
-    let handles: Vec<(&str, u64, std::thread::JoinHandle<Option<ProviderUsage>>)> = PROVIDER_IDS.iter()
+    let handles: Vec<(&str, std::thread::JoinHandle<(Option<ProviderUsage>, u64)>)> = PROVIDER_IDS.iter()
         .filter(|id| want(id))
-        .map(|id| (*id, gen_of(id), std::thread::spawn(move || fetch_one(id, force))))
+        .map(|id| (*id, std::thread::spawn(move || { let r = fetch_one(id, force); (r, gen_of(id)) })))
         .collect();
 
-    // A provider invalidated while the slower ones were still running (a key
-    // removed in Settings) is dropped, so the response cannot report it as connected.
-    let providers: Vec<ProviderUsage> = handles.into_iter()
-        .filter_map(|(id, started, h)| h.join().ok().flatten().filter(|_| gen_of(id) == started))
+    // Wait for every provider first, then drop any invalidated since its own fetch
+    // finished (a key removed in Settings while slower ones ran), so the response
+    // cannot report it as connected.
+    let done: Vec<(&str, Option<ProviderUsage>, u64)> = handles.into_iter()
+        .filter_map(|(id, h)| h.join().ok().map(|(r, g)| (id, r, g)))
+        .collect();
+    let providers: Vec<ProviderUsage> = done.into_iter()
+        .filter_map(|(id, r, g)| r.filter(|_| gen_of(id) == g))
         .collect();
 
     ProvidersResponse::from_readings(providers)
