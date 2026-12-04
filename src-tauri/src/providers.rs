@@ -234,6 +234,7 @@ fn fetch_claude() -> ProviderUsage {
     };
 
     let resp = ureq::get(CLAUDE_USAGE)
+        .timeout(std::time::Duration::from_secs(15))
         .set("Authorization", &format!("Bearer {token}"))
         .set("anthropic-beta", CLAUDE_BETA)
         .set("User-Agent", USER_AGENT)
@@ -322,6 +323,7 @@ fn fetch_codex() -> ProviderUsage {
     let account_id = auth["tokens"]["account_id"].as_str().unwrap_or("").to_string();
 
     let resp = ureq::get(CODEX_USAGE)
+        .timeout(std::time::Duration::from_secs(15))
         .set("Authorization", &format!("Bearer {token}"))
         .set("ChatGPT-Account-ID", &account_id)
         .set("User-Agent", USER_AGENT)
@@ -384,6 +386,7 @@ fn fetch_glm() -> ProviderUsage {
     };
 
     let resp = ureq::get(GLM_QUOTA)
+        .timeout(std::time::Duration::from_secs(15))
         .set("Authorization", &token)
         .set("Accept-Language", "en-US,en")
         .set("Content-Type", "application/json")
@@ -1131,10 +1134,12 @@ pub fn start_background_refresh(app: tauri::AppHandle) {
             // Short ticks so a change of interval or provider list applies at once.
             std::thread::sleep(std::time::Duration::from_secs(5));
             let (enabled, secs) = REFRESH_PLAN.lock().map(|p| p.clone()).unwrap_or_default();
-            // Never sooner than the cache TTL, or the fetch is answered from cache.
-            if enabled.is_empty() || last.elapsed().as_secs() < secs.max(MIN_FETCH_INTERVAL_SECS as u64 + 2) { continue; }
+            // Counted from the end of the last sweep, and longer than the cache TTL
+            // plus the slowest provider, so a sweep never lands on a cache hit.
+            if enabled.is_empty() || last.elapsed().as_secs() < secs.max(MIN_FETCH_INTERVAL_SECS as u64 + 20) { continue; }
+            let response = fetch_providers(enabled, false);
             last = std::time::Instant::now();
-            let _ = app.emit("providers-updated", fetch_providers(enabled, false));
+            let _ = app.emit("providers-updated", response);
         }
     });
 }

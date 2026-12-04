@@ -142,15 +142,42 @@ export default function App() {
     invoke('set_refresh_plan', { enabled: enabledKey.split(',').filter(Boolean), secs: settings.refreshSecs }).catch(() => {});
   }, [enabledKey, settings.refreshSecs]);
 
+  // Keeps each provider's newest reading and drops providers that are switched
+  // off, so a slow background sweep can never overwrite a fresher foreground one.
+  const enabledRef = useRef(enabledKey);
+  enabledRef.current = enabledKey;
+  const mergeReadings = useCallback((incoming: ProvidersResponse) => {
+    setData(prev => {
+      const enabled = enabledRef.current.split(',').filter(Boolean);
+      const byId = new Map((prev?.providers ?? []).map(p => [p.id, p]));
+      for (const p of incoming.providers) {
+        if (!enabled.includes(p.id)) continue;
+        const old = byId.get(p.id);
+        // A failure has no timestamp of its own, so it counts as arriving now.
+        const now = Math.floor(Date.now() / 1000);
+        if (!old || (p.updated_at_unix ?? now) >= (old.updated_at_unix ?? 0)) byId.set(p.id, p);
+      }
+      return {
+        providers: [...byId.values()],
+        updated_at_unix: Math.max(prev?.updated_at_unix ?? 0, incoming.updated_at_unix ?? 0) || null,
+      };
+    });
+  }, []);
+
   useEffect(() => {
     const off = listen<ProvidersResponse>('providers-updated', e => {
-      if (!manualRefresh.current) setData(e.payload);
+      if (!manualRefresh.current) mergeReadings(e.payload);
     });
-    // Showing the popover repaints from the cache the background loop kept warm.
-    const onFocus = () => { if (!manualRefresh.current) void refresh(); };
+    // Showing the popover repaints from the cache the background loop kept warm,
+    // without a fetch of its own.
+    const onFocus = () => {
+      if (manualRefresh.current) return;
+      invoke<ProvidersResponse>('get_cached_providers', { enabled: enabledRef.current.split(',').filter(Boolean) })
+        .then(mergeReadings).catch(() => {});
+    };
     window.addEventListener('focus', onFocus);
     return () => { void off.then(f => f()); window.removeEventListener('focus', onFocus); };
-  }, [refresh]);
+  }, [mergeReadings]);
 
   const nowSec = Math.floor(Date.now() / 1000);
 
