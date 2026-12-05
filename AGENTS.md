@@ -53,8 +53,10 @@ approval. Publishing to GitHub alone does not update the npm installer.
 
 ## Signing
 
-Ad-hoc signed, not notarised. Both terminal installers keep macOS first launch
-assessment in place. Document the supported **Open Anyway** flow in the README.
+Ad-hoc signed, not notarised. Both terminal installers verify the SHA-256 and
+the code signature, then install without the quarantine flag, so the app opens
+with no macOS prompt (Hermann, 2026-12-05). A direct dmg download still gets the
+prompt, so keep the **Open Anyway** flow in the README for that path.
 
 ## Two real gotchas already hit once each
 

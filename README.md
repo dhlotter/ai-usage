@@ -94,8 +94,12 @@ location, open it from Applications in Finder or use Terminal:
 open "/Applications/AI Usage.app"
 ```
 
-AI Usage is not notarised. If macOS says **Apple could not verify** AI Usage on
-first launch, the app is already installed. You do not need to reinstall.
+Both installers check the download's SHA-256 and code signature before
+installing, so AI Usage opens straight away with no macOS prompt.
+
+AI Usage is not notarised. If you installed from the [direct download](#direct-download)
+and macOS says **Apple could not verify** AI Usage on first launch, the app is
+already installed. You do not need to reinstall.
 
 1. Click **Done**, not **Move to Bin** (or **Move to Trash**).
 2. Open **System Settings > Privacy & Security** and scroll down to **Security**.
