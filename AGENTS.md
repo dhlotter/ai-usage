@@ -43,7 +43,7 @@ a docs change can wait for the next one that does.
 4. `gh release create vX.Y.Z <dmg-path> --notes "..."`.
 
 Keep the checksum in the release notes body in the format
-`` `sha256  <hash>` ``. `install.sh` refuses to install without it.
+`` `sha256  <hash>` ``, so direct download users can check the dmg.
 
 For npm installs, also bump the package version in `scripts/npm-installer/package.json`
 and pin the app version and matching DMG checksum in `scripts/npm-installer/cli.mjs`.
@@ -56,9 +56,9 @@ approval. Publishing to GitHub alone does not update the npm installer.
 Ad-hoc signed, not notarised. The npm installer checks a SHA-256 pinned in the
 npm package (live only after 2FA approval), then installs without the
 quarantine flag, so the app opens with no macOS prompt (Hermann, 2026-12-05).
-`install.sh` reads its checksum from the same GitHub release as the dmg, so it
-keeps the quarantine flag and the macOS prompt. Keep the **Open Anyway** flow in
-the README for install.sh and direct downloads.
+The shell installer was removed the same day. Without Node.js, use the direct
+dmg download, which gets the macOS prompt. Keep the **Open Anyway** flow in the
+README for that path.
 
 ## Two real gotchas already hit once each
 

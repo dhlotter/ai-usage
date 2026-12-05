@@ -45,14 +45,14 @@ smaller version.
 
 ## Install
 
-Requires macOS 14 or later and works on both Apple Silicon and Intel. Both
-installers verify the download and install to `/Applications` by default.
+Requires macOS 14 or later and works on both Apple Silicon and Intel. The
+installer verifies the download and installs to `/Applications` by default.
 
 The features above describe the code on `main`. See [GitHub Releases](../../releases)
 for what's available to download. The npm installer uses the app release its
 published package was built to install, which may lag behind GitHub Releases.
 
-### 1. npm (recommended for installs and updates)
+### npm (installs and updates)
 
 Requires [Node.js](https://nodejs.org/) 22.18 or later. You don't need an npm
 account, and the app itself doesn't need Node.js to run.
@@ -65,25 +65,8 @@ If `npx` asks whether to install the package, confirm. Run the same command to
 update. Quit AI Usage first if you are updating an older copy. The installer
 leaves your settings alone and does nothing if your version is current or newer.
 
-### 2. Shell script (fresh installs without Node.js)
-
-Download [the installer script](https://github.com/dhlotter/ai-usage/blob/main/install.sh),
-review it, then run it in Terminal:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/dhlotter/ai-usage/main/install.sh -o install-ai-usage.sh && less install-ai-usage.sh
-```
-
-If the download fails, stop. After reviewing the script, press **q**, then run:
-
-```bash
-bash install-ai-usage.sh
-```
-
-The script stops if AI Usage is already installed. To update without Node.js,
-quit AI Usage, move the old app to the Trash,
-then run the script again. Both installers accept `--app-dir "$HOME/Applications"`
-if you can't write to `/Applications`.
+The installer accepts `--app-dir "$HOME/Applications"` if you can't write to
+`/Applications`. Without Node.js, use the [direct download](#direct-download).
 
 ### First launch
 
@@ -97,9 +80,8 @@ open "/Applications/AI Usage.app"
 The npx installer checks the download against a SHA-256 pinned in the npm
 package, so AI Usage opens straight away with no macOS prompt.
 
-AI Usage is not notarised. The shell script, a [direct download](#direct-download),
-or a copy put there by an npm installer older than 0.2.10 gets the macOS
-prompt. If macOS says **Apple could not verify** AI Usage on first
+AI Usage is not notarised. A [direct download](#direct-download), or a copy put
+there by an npm installer older than 0.2.10, gets the macOS prompt. If macOS says **Apple could not verify** AI Usage on first
 launch, the app is already installed. You do not need to reinstall.
 
 1. Click **Done**, not **Move to Bin** (or **Move to Trash**).
@@ -117,7 +99,8 @@ override the warning.
 
 Download the `.dmg` from [GitHub Releases](../../releases), open it, and drag
 `AI Usage.app` into Applications. The same [first launch](#first-launch) steps
-apply. You can also [build from source](#dev).
+apply. Each release's notes carry the dmg's SHA-256 if you want to check it with
+`shasum -a 256`. You can also [build from source](#dev).
 
 ---
 
