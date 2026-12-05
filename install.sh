@@ -61,8 +61,10 @@ echo "Installing to $DEST..."
 /usr/bin/codesign --verify --deep --strict -R '=identifier "com.dhlotter.ai-usage"' "$TMP/$APP"
 VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -expect string -o - "$TMP/$APP/Contents/Info.plist")"
 [[ "$VERSION" = "${TAG#v}" ]] || fail "The verified app has an unexpected version."
-# No quarantine flag: the checksum and signature checks above stand in for the macOS first-launch prompt.
+# Keep the normal macOS assessment on first launch, even though curl fetched the image.
+/usr/bin/xattr -w com.apple.quarantine "0081;$(printf '%x' "$(/bin/date +%s)");AI Usage Installer;" "$TMP/$APP"
 /usr/bin/hdiutil detach -quiet "$MNT"
 /bin/mv -n "$TMP/$APP" "$DEST/"
 [[ ! -e "$TMP/$APP" ]] || fail "An app already exists at $DEST/$APP. It was not overwritten."
 echo "Installed $TAG to $DEST/$APP. Open it from Finder."
+echo "If Apple cannot verify the app, see System Settings > Privacy & Security > Open Anyway."
