@@ -97,10 +97,20 @@ override the warning.
 
 ### Direct download
 
-Download the `.dmg` from [GitHub Releases](../../releases), open it, and drag
-`AI Usage.app` into Applications. The same [first launch](#first-launch) steps
-apply. Each release's notes carry the dmg's SHA-256 if you want to check it with
-`shasum -a 256`. You can also [build from source](#dev).
+1. Download the `.dmg` from [GitHub Releases](../../releases).
+2. Check it against the `sha256` line in that release's notes. The two values
+   must match. Do not open the image if they differ.
+
+   ```bash
+   shasum -a 256 ~/Downloads/AI.Usage_*_universal.dmg
+   ```
+
+3. Open the image and drag `AI Usage.app` into Applications, or into
+   `~/Applications` if you can't write to `/Applications`. To update, quit
+   AI Usage first and replace the old copy when Finder asks.
+
+The same [first launch](#first-launch) steps apply. You can also
+[build from source](#dev).
 
 ---
 
