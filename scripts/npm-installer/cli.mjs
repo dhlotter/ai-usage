@@ -185,8 +185,7 @@ async function main(args) {
     await run('/usr/bin/codesign', ['--verify', '--deep', '--strict', '-R', `=identifier "${bundleId}"`, staged]);
     if ((await readBundle(staged))?.version !== appVersion) throw new Error('The verified app has an unexpected version.');
 
-    // npm downloads are not tagged as browser downloads. Keep first-launch assessment with macOS.
-    await run('/usr/bin/xattr', ['-w', 'com.apple.quarantine', `0081;${Math.floor(Date.now() / 1000).toString(16)};AI Usage Installer;`, staged]);
+    // No quarantine flag: the checksum and signature checks above stand in for the macOS first-launch prompt.
     await run('/usr/bin/hdiutil', ['detach', '-quiet', mount]);
 
     if (installed) {
@@ -206,7 +205,6 @@ async function main(args) {
       await moveIntoPlace(staged, destination);
     }
     console.log(`${installed ? `Updated AI Usage from ${installed.version} to ${appVersion} at` : 'Installed'} ${destination}. Open it from Finder.`);
-    console.log('This release is not notarized. macOS may ask you to review it in Privacy & Security.');
   } finally {
     // Only remove staging once the mount is gone, even if attach itself failed.
     if (await pathInfo(mount)) {

@@ -94,8 +94,13 @@ location, open it from Applications in Finder or use Terminal:
 open "/Applications/AI Usage.app"
 ```
 
-AI Usage is not notarised. If macOS says **Apple could not verify** AI Usage on
-first launch, the app is already installed. You do not need to reinstall.
+The npx installer checks the download against a SHA-256 pinned in the npm
+package, so AI Usage opens straight away with no macOS prompt.
+
+AI Usage is not notarised. The shell script, a [direct download](#direct-download),
+or a copy put there by an npm installer older than 0.2.10 gets the macOS
+prompt. If macOS says **Apple could not verify** AI Usage on first
+launch, the app is already installed. You do not need to reinstall.
 
 1. Click **Done**, not **Move to Bin** (or **Move to Trash**).
 2. Open **System Settings > Privacy & Security** and scroll down to **Security**.
