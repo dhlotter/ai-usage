@@ -1,12 +1,15 @@
 import { useEffect, useState, useCallback, useRef, type CSSProperties } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
+import { listen } from '@tauri-apps/api/event';
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
 import {
   AUTH_MESSAGES, DANGER_RGB, NEUTRAL_RGB, PROVIDER_META, ProviderUsage, ProvidersResponse, Settings,
   barColor, displayPct, fmtCountdown, loadSettings, pctTextColor, refreshAge, trayDisplay, useSettingsSync, worstWindow,
 } from './shared';
 import './App.css';
+
+const PROVIDER_ORDER = ['claude', 'codex', 'glm', 'antigravity'];
 
 export default function App() {
   const [data, setData] = useState<ProvidersResponse | null>(null);
@@ -18,9 +21,11 @@ export default function App() {
   const rootRef = useRef<HTMLDivElement>(null);
   const liveLandedRef = useRef(false);
   const requestId = useRef(0);
+  const enabledRef = useRef('');
   const manualRefresh = useRef(false);
   const pendingSelection = useRef<string[] | null>(null);
   const enabledKey = Object.keys(settings.enabled).filter(id => settings.enabled[id]).sort().join(',');
+  enabledRef.current = enabledKey;
 
   useSettingsSync(setSettings);
   useEffect(() => { getVersion().then(setVersion).catch(() => {}); }, []);
@@ -50,6 +55,21 @@ export default function App() {
     return () => { ro?.disconnect(); cancelAnimationFrame(raf); };
   }, []);
 
+  // One way to paint a result. Rows come from the view, a provider missing from
+  // it keeps its old row, a disabled provider is dropped, and the freshness label
+  // is the newest reading that is actually visible.
+  const applyView = useCallback((view: ProvidersResponse, enabled: string[]) => {
+    setData(prev => {
+      const old = (prev?.providers ?? []).filter(p => enabled.includes(p.id));
+      const providers = [
+        ...old.map(p => view.providers.find(v => v.id === p.id) ?? p),
+        ...view.providers.filter(v => enabled.includes(v.id) && !old.some(p => p.id === v.id)),
+      ].sort((a, b) => PROVIDER_ORDER.indexOf(a.id) - PROVIDER_ORDER.indexOf(b.id));
+      const stamps = providers.map(p => p.updated_at_unix ?? 0);
+      return { providers, updated_at_unix: Math.max(0, ...stamps) || null };
+    });
+  }, []);
+
   const refresh = useCallback(async (force = false, only?: string[]) => {
     const id = ++requestId.current;
     const enabled = only ?? enabledKey.split(',').filter(Boolean);
@@ -57,19 +77,17 @@ export default function App() {
       const cmd = force ? 'force_refresh_providers' : 'get_providers';
       const response = await invoke<ProvidersResponse>(cmd, { enabled });
       if (id !== requestId.current) return false;
-      if (only) {
-        setData(previous => ({
-          providers: [...(previous?.providers ?? []).filter(p => !only.includes(p.id)), ...response.providers],
-          updated_at_unix: Math.max(previous?.updated_at_unix ?? 0, response.updated_at_unix ?? 0) || null,
-        }));
-      } else {
-        setData(response);
-      }
+      // The cache already holds anything newer a background fetch stored while
+      // this request ran, so paint from it and never from the older response.
+      const cached = await invoke<ProvidersResponse>('get_cached_providers', { enabled }).catch(() => null);
+      if (id !== requestId.current) return false;
+      const providers = response.providers.map(p => cached?.providers.find(c => c.id === p.id) ?? p);
+      applyView({ providers, updated_at_unix: null }, enabledRef.current.split(',').filter(Boolean));
       liveLandedRef.current = true;
       return true;
     }
     catch (e) { console.error(e); return false; }
-  }, [enabledKey]);
+  }, [enabledKey, applyView]);
 
   // Manual click means "ignore any backoff and check right now" (e.g. right
   // after opening Antigravity while an earlier miss is still in its backoff
@@ -134,6 +152,33 @@ export default function App() {
     }, settings.refreshSecs * 1000);
     return () => clearInterval(iv);
   }, [refresh, settings.refreshSecs]);
+
+  // The refresh timer above stops while the popover is hidden, so the Rust side
+  // refreshes on the same interval and pushes the result here.
+  useEffect(() => {
+    invoke('set_refresh_plan', { enabled: enabledKey.split(',').filter(Boolean), secs: settings.refreshSecs }).catch(() => {});
+  }, [enabledKey, settings.refreshSecs]);
+
+  // The Rust cache is the one source of truth. A background fetch or a focus
+  // only repaints from it, so ordering and failure handling stay in one place.
+  const pullCached = useCallback(async () => {
+    const id = requestId.current;
+    const enabled = enabledRef.current.split(',').filter(Boolean);
+    try {
+      const cached = await invoke<ProvidersResponse>('get_cached_providers', { enabled });
+      // Skip an empty cache, a foreground request that started meanwhile, and a manual refresh.
+      if (cached.providers.length === 0 || id !== requestId.current || manualRefresh.current) return;
+      applyView(cached, enabled);
+    } catch { /* the cache read is best effort */ }
+  }, [applyView]);
+
+  useEffect(() => {
+    const off = listen('providers-updated', () => { void pullCached(); });
+    // Showing the popover repaints from the cache the background loop kept warm,
+    // without a fetch of its own.
+    window.addEventListener('focus', pullCached);
+    return () => { void off.then(f => f()); window.removeEventListener('focus', pullCached); };
+  }, [pullCached]);
 
   const nowSec = Math.floor(Date.now() / 1000);
 
