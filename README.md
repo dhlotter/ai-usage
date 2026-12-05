@@ -98,12 +98,10 @@ override the warning.
 ### Direct download
 
 1. Download the `.dmg` from [GitHub Releases](../../releases).
-2. Check it against the `sha256` line in that release's notes. The two values
+2. Check it against the `sha256` line in that release's notes. In Terminal,
+   type `shasum -a 256 ` (with the trailing space), drag the `.dmg` you just
+   downloaded from Finder into the window, and press Return. The two values
    must match. Do not open the image if they differ.
-
-   ```bash
-   shasum -a 256 ~/Downloads/AI.Usage_*_universal.dmg
-   ```
 
 3. Open the image and drag `AI Usage.app` into Applications, or into
    `~/Applications` if you can't write to `/Applications`. To update, quit
