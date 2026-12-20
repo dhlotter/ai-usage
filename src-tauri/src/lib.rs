@@ -59,8 +59,39 @@ fn resize_window(app: tauri::AppHandle, height: f64) {
     }
 }
 
+/// True when another copy holds the lock. The login LaunchAgent runs the binary
+/// directly, which skips macOS's one copy per app rule, so without this a
+/// second launch adds a second tray icon.
+#[cfg(unix)]
+fn held_by_another_copy(path: &std::path::Path) -> bool {
+    use std::os::unix::io::IntoRawFd;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(file) = std::fs::OpenOptions::new().create(true).write(true).open(path) else {
+        return false;
+    };
+    // The fd is leaked on purpose: the lock must live as long as the process.
+    let fd = file.into_raw_fd();
+    if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return false;
+    }
+    // Only "already locked" proves another copy. Any other error must not stop the only copy.
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Application Support, not Caches or TMPDIR: a cache cleaner could delete the
+    // lock under a running copy, and launchd and Finder can hand out different temp dirs.
+    #[cfg(unix)]
+    if let Some(dir) = dirs::data_dir() {
+        if held_by_another_copy(&dir.join("com.dhlotter.ai-usage").join("ai-usage.lock")) {
+            eprintln!("AI Usage is already running, exiting");
+            return;
+        }
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -189,4 +220,20 @@ fn toggle_window(app: &tauri::AppHandle, tray_rect: Option<tauri::Rect>) {
 
     window.show().unwrap();
     window.set_focus().unwrap();
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn second_copy_sees_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai-usage.lock");
+        assert!(!super::held_by_another_copy(&path));
+        assert!(super::held_by_another_copy(&path));
+    }
+
+    #[test]
+    fn unopenable_lock_still_starts() {
+        assert!(!super::held_by_another_copy(std::path::Path::new("/dev/null/ai-usage.lock")));
+    }
 }
