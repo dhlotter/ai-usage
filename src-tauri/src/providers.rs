@@ -287,8 +287,11 @@ fn claude_token<'a>(kc: &'a Value, field: &str) -> Option<&'a str> {
 
 /// A confirmed sign out, not a hiccup: the last reading may belong to another
 /// account, so forget it and skip the grace `degrade` gives doubtful failures.
+/// The new generation retires that reading in requests that already hold it,
+/// and `begin` moves this fetch along so its own result still counts.
 fn signed_out(id: &str, failure: ProviderUsage) -> ProviderUsage {
-    if let Ok(mut map) = last_good().lock() { map.remove(id); }
+    let had_reading = last_good().lock().is_ok_and(|map| map.contains_key(id));
+    if had_reading && !stale(id) { invalidate(id); begin(id); }
     degrade(id, failure, ERROR_BACKOFF_SECS)
 }
 
@@ -917,6 +920,8 @@ mod tests {
         invalidate(id);
         let waiting = (publish_quota(id, usage(id, "ok", 42.0)), gen_of(id));
         signed_out(id, usage(id, "no_credentials", 0.0));
+        assert_ne!(gen_of(id), waiting.1, "the reading it holds is retired");
+        assert!(!stale(id), "the sign out itself still counts");
 
         let shown = newest(vec![(id, Some(waiting.clone()))]);
         assert_eq!(shown[0].auth_state, "no_credentials");
@@ -1346,13 +1351,17 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
 }
 
 /// Every result gives way to anything newer in the cache: while slower providers
-/// ran, another fetch may have seen a sign out. That read comes before the
-/// generation check, so a key removed after it still fails the check.
+/// ran, another fetch may have seen a sign out. A result from an older generation
+/// never shows. Only what was cached since can replace it, and after a removed key
+/// that is nothing, so the row goes.
 fn newest(done: Vec<(&str, Option<(ProviderUsage, u64)>)>) -> Vec<ProviderUsage> {
     done.into_iter()
-        .filter_map(|(id, r)| r.map(|(u, g)| (id, latest(id).unwrap_or(u), g)))
-        .filter(|(id, _, g)| gen_of(id) == *g)
-        .map(|(_, u, _)| u)
+        .filter_map(|(id, r)| {
+            let (u, g) = r?;
+            // Read before the generation check, so a change in between is caught by it.
+            let cached = latest(id);
+            if gen_of(id) == g { Some(cached.unwrap_or(u)) } else { latest(id) }
+        })
         .collect()
 }
 
