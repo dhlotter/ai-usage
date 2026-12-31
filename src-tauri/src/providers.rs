@@ -285,6 +285,10 @@ fn claude_token<'a>(kc: &'a Value, field: &str) -> Option<&'a str> {
     kc["claudeAiOauth"][field].as_str().filter(|t| !t.is_empty())
 }
 
+fn claude_signed_out(kc: &Value) -> bool {
+    claude_token(kc, "accessToken").is_none() && claude_token(kc, "refreshToken").is_none()
+}
+
 fn fetch_claude() -> ProviderUsage {
     if let Some(c) = cached("claude") { return c; }
 
@@ -297,15 +301,16 @@ fn fetch_claude() -> ProviderUsage {
     };
 
     let Some(mut kc) = claude_keychain() else { return degrade("claude", u, ERROR_BACKOFF_SECS); };
-    if claude_token(&kc, "accessToken").is_none() && claude_token(&kc, "refreshToken").is_none() {
-        u.auth_error = Some("Claude Code is signed out. Run `claude auth login` in Terminal.".into());
-        return degrade("claude", u, ERROR_BACKOFF_SECS);
-    }
     let expires_ms = kc["claudeAiOauth"]["expiresAt"].as_i64().unwrap_or(i64::MAX);
-    if expires_ms / 1000 < Local::now().timestamp() + 60 {
+    if !claude_signed_out(&kc) && expires_ms / 1000 < Local::now().timestamp() + 60 {
         refresh_claude_token();
         let Some(fresh) = claude_keychain() else { return degrade("claude", u, ERROR_BACKOFF_SECS); };
         kc = fresh;
+    }
+    // After the refresh, so a sign out while it ran is caught too.
+    if claude_signed_out(&kc) {
+        u.auth_error = Some("Claude Code is signed out. Run `claude auth login` in Terminal.".into());
+        return degrade("claude", u, ERROR_BACKOFF_SECS);
     }
     let token = match claude_token(&kc, "accessToken") {
         Some(t) => t.to_string(),
@@ -866,24 +871,29 @@ mod tests {
         }
     }
 
-    #[test]
-    fn signed_out_claude_item_has_no_token() {
-        let out = serde_json::json!({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}});
-        assert_eq!(claude_token(&out, "accessToken"), None);
-        assert_eq!(claude_token(&out, "refreshToken"), None);
+    /// Held by every test that uses the real "claude" cache entry, tests run in parallel.
+    static CLAUDE_CACHE: Mutex<()> = Mutex::new(());
 
-        let signed_in = serde_json::json!({"claudeAiOauth": {"accessToken": "canary"}});
-        assert_eq!(claude_token(&signed_in, "accessToken"), Some("canary"));
+    #[test]
+    fn claude_is_signed_out_only_when_both_tokens_are_empty() {
+        let item = |access: &str, refresh: &str| serde_json::json!({"claudeAiOauth": {"accessToken": access, "refreshToken": refresh}});
+        assert!(claude_signed_out(&item("", "")));
+        assert!(claude_signed_out(&serde_json::json!({})));
+        assert!(!claude_signed_out(&item("canary", "")));
+        assert!(!claude_signed_out(&item("", "canary")), "a refresh can still recover this one");
     }
 
     /// Reads the real keychain. Run it while `claude auth status` says signed out.
     #[test]
     #[ignore = "requires a signed-out Claude CLI"]
     fn claude_signed_out_live() {
+        let _cache = CLAUDE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         invalidate("claude");
         let shown = fetch_claude();
+        invalidate("claude");
         assert_eq!(shown.auth_state, "no_credentials");
-        println!("{:?}", shown.auth_error);
+        // A missing keychain item is also no_credentials, only the message tells them apart.
+        assert!(shown.auth_error.is_some_and(|e| e.contains("claude auth login")));
     }
 
     #[test]
@@ -902,6 +912,7 @@ mod tests {
     fn cached_read_falls_back_to_last_good_and_skips_the_unknown() {
         // Uses the real provider ids because get_cached_providers only looks at
         // those three. Cleaned up at the end so the other tests are unaffected.
+        let _cache = CLAUDE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         invalidate("claude");
         invalidate("codex");
         put_good("claude", usage("claude", "ok", 42.0));
