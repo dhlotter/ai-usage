@@ -287,12 +287,23 @@ fn claude_token<'a>(kc: &'a Value, field: &str) -> Option<&'a str> {
 
 /// A confirmed sign out, not a hiccup: the last reading may belong to another
 /// account, so forget it and skip the grace `degrade` gives doubtful failures.
-/// The new generation retires that reading in requests that already hold it,
-/// and `begin` moves this fetch along so its own result still counts.
+/// A new generation retires that reading in requests that already hold it. It is
+/// all one step under the `gens` lock, so they always find this result instead.
 fn signed_out(id: &str, failure: ProviderUsage) -> ProviderUsage {
-    let had_reading = last_good().lock().is_ok_and(|map| map.contains_key(id));
-    if had_reading && !stale(id) { invalidate(id); begin(id); }
-    degrade(id, failure, ERROR_BACKOFF_SECS)
+    let Ok(mut g) = gens().lock() else { return failure };
+    let generation = g.entry(id.to_string()).or_insert(0);
+    if STARTED.with(|s| s.borrow().as_ref().is_some_and(|(i, n)| i == id && n != generation)) { return failure; }
+    if last_good().lock().is_ok_and(|mut map| map.remove(id).is_some()) {
+        *generation += 1;
+        // Moves this fetch along, so its own result still counts.
+        STARTED.with(|s| *s.borrow_mut() = Some((id.to_string(), *generation)));
+    }
+    if let Ok(mut map) = auth_fails().lock() { map.remove(id); }
+    let now = Local::now().timestamp();
+    if let Ok(mut map) = cache().lock() {
+        map.insert(id.to_string(), Cached { result: failure.clone(), valid_until_unix: now + ERROR_BACKOFF_SECS, failed: true, at: now });
+    }
+    failure
 }
 
 fn claude_signed_out(kc: &Value) -> bool {
@@ -928,6 +939,20 @@ mod tests {
 
         invalidate(id);
         assert!(newest(vec![(id, Some(waiting))]).is_empty(), "a removed key still drops the row");
+    }
+
+    #[test]
+    fn a_sign_out_never_leaves_a_waiting_request_without_a_row() {
+        let id = "test-one-step";
+        for _ in 0..500 {
+            let waiting = (publish_quota(id, usage(id, "ok", 42.0)), gen_of(id));
+            std::thread::scope(|s| {
+                s.spawn(|| signed_out(id, usage(id, "no_credentials", 0.0)));
+                for _ in 0..50 { assert_eq!(newest(vec![(id, Some(waiting.clone()))]).len(), 1); }
+            });
+            assert_eq!(newest(vec![(id, Some(waiting))])[0].auth_state, "no_credentials");
+        }
+        invalidate(id);
     }
 
     #[test]
