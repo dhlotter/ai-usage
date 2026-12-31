@@ -148,7 +148,7 @@ const AUTH_GRACE_FAILS: u32 = 3;
 /// already have, so keep showing the last good reading instead of replacing it
 /// with an error. Missing or rejected credentials blank the card only once
 /// they repeat AUTH_GRACE_FAILS fetches in a row, so a refresh in flight does
-/// not flash "sign in".
+/// not flash "sign in". A confirmed sign out skips that grace, see `signed_out`.
 fn degrade(id: &str, failure: ProviderUsage, backoff_secs: i64) -> ProviderUsage {
     let backoff = backoff_secs.clamp(1, MAX_BACKOFF_SECS);
     let mut transient = matches!(failure.auth_state.as_str(), "rate_limited" | "network_error");
@@ -296,6 +296,22 @@ fn claude_signed_out(kc: &Value) -> bool {
     claude_token(kc, "accessToken").is_none() && claude_token(kc, "refreshToken").is_none()
 }
 
+fn claude_signed_out_card(mut u: ProviderUsage) -> ProviderUsage {
+    u.auth_state = "no_credentials".into();
+    u.auth_error = Some("Claude Code is signed out. Run `claude auth login` in Terminal.".into());
+    signed_out("claude", u)
+}
+
+/// The keychain item, read again after a refresh when its token has expired, so
+/// a sign out while the refresh ran shows in what the caller gets.
+fn current_claude_item(mut read: impl FnMut() -> Option<Value>, refresh: impl FnOnce()) -> Option<Value> {
+    let kc = read()?;
+    let expires_ms = kc["claudeAiOauth"]["expiresAt"].as_i64().unwrap_or(i64::MAX);
+    if claude_signed_out(&kc) || expires_ms / 1000 >= Local::now().timestamp() + 60 { return Some(kc); }
+    refresh();
+    read()
+}
+
 fn fetch_claude() -> ProviderUsage {
     if let Some(c) = cached("claude") { return c; }
 
@@ -307,18 +323,8 @@ fn fetch_claude() -> ProviderUsage {
         ..Default::default()
     };
 
-    let Some(mut kc) = claude_keychain() else { return degrade("claude", u, ERROR_BACKOFF_SECS); };
-    let expires_ms = kc["claudeAiOauth"]["expiresAt"].as_i64().unwrap_or(i64::MAX);
-    if !claude_signed_out(&kc) && expires_ms / 1000 < Local::now().timestamp() + 60 {
-        refresh_claude_token();
-        let Some(fresh) = claude_keychain() else { return degrade("claude", u, ERROR_BACKOFF_SECS); };
-        kc = fresh;
-    }
-    // After the refresh, so a sign out while it ran is caught too.
-    if claude_signed_out(&kc) {
-        u.auth_error = Some("Claude Code is signed out. Run `claude auth login` in Terminal.".into());
-        return signed_out("claude", u);
-    }
+    let Some(kc) = current_claude_item(claude_keychain, refresh_claude_token) else { return degrade("claude", u, ERROR_BACKOFF_SECS); };
+    if claude_signed_out(&kc) { return claude_signed_out_card(u); }
     let token = match claude_token(&kc, "accessToken") {
         Some(t) => t.to_string(),
         None => { u.auth_state = "auth_failed".into(); u.auth_error = Some("no access token".into()); return degrade("claude", u, ERROR_BACKOFF_SECS); }
@@ -338,6 +344,7 @@ fn fetch_claude() -> ProviderUsage {
         },
         Err(ureq::Error::Status(401, _)) => {
             refresh_claude_token();
+            if claude_keychain().is_some_and(|kc| claude_signed_out(&kc)) { return claude_signed_out_card(u); }
             u.auth_state = "auth_failed".into();
             u.auth_error = Some("Token rejected. Refreshed it via the Claude CLI, retrying shortly.".into());
             return degrade("claude", u, ERROR_BACKOFF_SECS);
@@ -888,6 +895,20 @@ mod tests {
         assert!(claude_signed_out(&serde_json::json!({})));
         assert!(!claude_signed_out(&item("canary", "")));
         assert!(!claude_signed_out(&item("", "canary")), "a refresh can still recover this one");
+    }
+
+    #[test]
+    fn a_sign_out_during_the_refresh_is_seen() {
+        let item = |access: &str, expires: i64| serde_json::json!({"claudeAiOauth": {"accessToken": access, "refreshToken": access, "expiresAt": expires}});
+        let run = |mut reads: Vec<Value>| {
+            let mut refreshed = false;
+            let kc = current_claude_item(|| Some(reads.remove(0)), || refreshed = true).unwrap();
+            (claude_signed_out(&kc), refreshed)
+        };
+        assert_eq!(run(vec![item("canary", 0), item("", 0)]), (true, true), "signed out while the refresh ran");
+        assert_eq!(run(vec![item("canary", 0), item("fresh", i64::MAX)]), (false, true));
+        assert_eq!(run(vec![item("", 0)]), (true, false), "nothing to refresh");
+        assert_eq!(run(vec![item("canary", i64::MAX)]), (false, false));
     }
 
     #[test]
