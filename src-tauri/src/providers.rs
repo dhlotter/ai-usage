@@ -278,6 +278,13 @@ fn claude_keychain() -> Option<Value> {
     serde_json::from_str(&read_keychain("Claude Code-credentials").ok()?).ok()
 }
 
+/// A token from Claude Code's keychain item. Signing out leaves the item in
+/// place with empty strings, and sending an empty token comes back as a 429,
+/// which reads as a rate limit that never ends.
+fn claude_token<'a>(kc: &'a Value, field: &str) -> Option<&'a str> {
+    kc["claudeAiOauth"][field].as_str().filter(|t| !t.is_empty())
+}
+
 fn fetch_claude() -> ProviderUsage {
     if let Some(c) = cached("claude") { return c; }
 
@@ -290,13 +297,17 @@ fn fetch_claude() -> ProviderUsage {
     };
 
     let Some(mut kc) = claude_keychain() else { return degrade("claude", u, ERROR_BACKOFF_SECS); };
+    if claude_token(&kc, "accessToken").is_none() && claude_token(&kc, "refreshToken").is_none() {
+        u.auth_error = Some("Claude Code is signed out. Run `claude auth login` in Terminal.".into());
+        return degrade("claude", u, ERROR_BACKOFF_SECS);
+    }
     let expires_ms = kc["claudeAiOauth"]["expiresAt"].as_i64().unwrap_or(i64::MAX);
     if expires_ms / 1000 < Local::now().timestamp() + 60 {
         refresh_claude_token();
         let Some(fresh) = claude_keychain() else { return degrade("claude", u, ERROR_BACKOFF_SECS); };
         kc = fresh;
     }
-    let token = match kc["claudeAiOauth"]["accessToken"].as_str() {
+    let token = match claude_token(&kc, "accessToken") {
         Some(t) => t.to_string(),
         None => { u.auth_state = "auth_failed".into(); u.auth_error = Some("no access token".into()); return degrade("claude", u, ERROR_BACKOFF_SECS); }
     };
@@ -853,6 +864,26 @@ mod tests {
             windows: vec![UsageWindow::new("5 hour", pct, 0)],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn signed_out_claude_item_has_no_token() {
+        let out = serde_json::json!({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}});
+        assert_eq!(claude_token(&out, "accessToken"), None);
+        assert_eq!(claude_token(&out, "refreshToken"), None);
+
+        let signed_in = serde_json::json!({"claudeAiOauth": {"accessToken": "canary"}});
+        assert_eq!(claude_token(&signed_in, "accessToken"), Some("canary"));
+    }
+
+    /// Reads the real keychain. Run it while `claude auth status` says signed out.
+    #[test]
+    #[ignore = "requires a signed-out Claude CLI"]
+    fn claude_signed_out_live() {
+        invalidate("claude");
+        let shown = fetch_claude();
+        assert_eq!(shown.auth_state, "no_credentials");
+        println!("{:?}", shown.auth_error);
     }
 
     #[test]
