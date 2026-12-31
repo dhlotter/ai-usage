@@ -930,12 +930,14 @@ mod tests {
         let id = "test-waiting";
         invalidate(id);
         let waiting = (publish_quota(id, usage(id, "ok", 42.0)), gen_of(id));
+        begin(id); // as fetch_one does
         signed_out(id, usage(id, "no_credentials", 0.0));
         assert_ne!(gen_of(id), waiting.1, "the reading it holds is retired");
         assert!(!stale(id), "the sign out itself still counts");
 
         let shown = newest(vec![(id, Some(waiting.clone()))]);
         assert_eq!(shown[0].auth_state, "no_credentials");
+        assert_eq!(newest(vec![(id, None)])[0].auth_state, "no_credentials", "also when its own fetch was dropped");
 
         invalidate(id);
         assert!(newest(vec![(id, Some(waiting))]).is_empty(), "a removed key still drops the row");
@@ -1375,17 +1377,15 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
     ProvidersResponse::from_readings(newest(done))
 }
 
-/// Every result gives way to anything newer in the cache: while slower providers
-/// ran, another fetch may have seen a sign out. A result from an older generation
-/// never shows. Only what was cached since can replace it, and after a removed key
-/// that is nothing, so the row goes.
+/// The cache holds the newest result, so it wins: while slower providers ran,
+/// another fetch may have seen a sign out. `invalidate` empties it, so a result
+/// it does not hold counts only if nothing was invalidated since. Both reads
+/// happen under the `gens` lock, so no change can land between them.
 fn newest(done: Vec<(&str, Option<(ProviderUsage, u64)>)>) -> Vec<ProviderUsage> {
     done.into_iter()
         .filter_map(|(id, r)| {
-            let (u, g) = r?;
-            // Read before the generation check, so a change in between is caught by it.
-            let cached = latest(id);
-            if gen_of(id) == g { Some(cached.unwrap_or(u)) } else { latest(id) }
+            let gens = gens().lock().ok()?;
+            latest(id).or_else(|| r.filter(|(_, g)| *g == gens.get(id).copied().unwrap_or(0)).map(|(u, _)| u))
         })
         .collect()
 }
