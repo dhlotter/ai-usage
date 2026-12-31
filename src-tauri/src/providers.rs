@@ -285,6 +285,13 @@ fn claude_token<'a>(kc: &'a Value, field: &str) -> Option<&'a str> {
     kc["claudeAiOauth"][field].as_str().filter(|t| !t.is_empty())
 }
 
+/// A confirmed sign out, not a hiccup: the last reading may belong to another
+/// account, so forget it and skip the grace `degrade` gives doubtful failures.
+fn signed_out(id: &str, failure: ProviderUsage) -> ProviderUsage {
+    if let Ok(mut map) = last_good().lock() { map.remove(id); }
+    degrade(id, failure, ERROR_BACKOFF_SECS)
+}
+
 fn claude_signed_out(kc: &Value) -> bool {
     claude_token(kc, "accessToken").is_none() && claude_token(kc, "refreshToken").is_none()
 }
@@ -310,7 +317,7 @@ fn fetch_claude() -> ProviderUsage {
     // After the refresh, so a sign out while it ran is caught too.
     if claude_signed_out(&kc) {
         u.auth_error = Some("Claude Code is signed out. Run `claude auth login` in Terminal.".into());
-        return degrade("claude", u, ERROR_BACKOFF_SECS);
+        return signed_out("claude", u);
     }
     let token = match claude_token(&kc, "accessToken") {
         Some(t) => t.to_string(),
@@ -883,12 +890,24 @@ mod tests {
         assert!(!claude_signed_out(&item("", "canary")), "a refresh can still recover this one");
     }
 
+    #[test]
+    fn a_sign_out_drops_the_old_numbers_at_once() {
+        let id = "test-signed-out";
+        put_good(id, usage(id, "ok", 42.0));
+
+        assert_eq!(signed_out(id, usage(id, "no_credentials", 0.0)).auth_state, "no_credentials");
+        let later = degrade(id, usage(id, "network_error", 0.0), 60);
+        assert_eq!(later.auth_state, "network_error", "a later failure must not bring the old numbers back");
+        invalidate(id);
+    }
+
     /// Reads the real keychain. Run it while `claude auth status` says signed out.
     #[test]
     #[ignore = "requires a signed-out Claude CLI"]
     fn claude_signed_out_live() {
         let _cache = CLAUDE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         invalidate("claude");
+        put_good("claude", usage("claude", "ok", 42.0));
         let shown = fetch_claude();
         invalidate("claude");
         assert_eq!(shown.auth_state, "no_credentials");
