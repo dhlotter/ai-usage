@@ -148,7 +148,7 @@ const AUTH_GRACE_FAILS: u32 = 3;
 /// already have, so keep showing the last good reading instead of replacing it
 /// with an error. Missing or rejected credentials blank the card only once
 /// they repeat AUTH_GRACE_FAILS fetches in a row, so a refresh in flight does
-/// not flash "sign in".
+/// not flash "sign in". A confirmed sign out skips that grace, see `signed_out`.
 fn degrade(id: &str, failure: ProviderUsage, backoff_secs: i64) -> ProviderUsage {
     let backoff = backoff_secs.clamp(1, MAX_BACKOFF_SECS);
     let mut transient = matches!(failure.auth_state.as_str(), "rate_limited" | "network_error");
@@ -285,6 +285,47 @@ fn claude_token<'a>(kc: &'a Value, field: &str) -> Option<&'a str> {
     kc["claudeAiOauth"][field].as_str().filter(|t| !t.is_empty())
 }
 
+/// A confirmed sign out, not a hiccup: the last reading may belong to another
+/// account, so forget it and skip the grace `degrade` gives doubtful failures.
+/// A new generation retires that reading in requests that already hold it. It is
+/// all one step under the `gens` lock, so they always find this result instead.
+fn signed_out(id: &str, failure: ProviderUsage) -> ProviderUsage {
+    let Ok(mut g) = gens().lock() else { return failure };
+    let generation = g.entry(id.to_string()).or_insert(0);
+    if STARTED.with(|s| s.borrow().as_ref().is_some_and(|(i, n)| i == id && n != generation)) { return failure; }
+    if last_good().lock().is_ok_and(|mut map| map.remove(id).is_some()) {
+        *generation += 1;
+        // Moves this fetch along, so its own result still counts.
+        STARTED.with(|s| *s.borrow_mut() = Some((id.to_string(), *generation)));
+    }
+    if let Ok(mut map) = auth_fails().lock() { map.remove(id); }
+    let now = Local::now().timestamp();
+    if let Ok(mut map) = cache().lock() {
+        map.insert(id.to_string(), Cached { result: failure.clone(), valid_until_unix: now + ERROR_BACKOFF_SECS, failed: true, at: now });
+    }
+    failure
+}
+
+fn claude_signed_out(kc: &Value) -> bool {
+    claude_token(kc, "accessToken").is_none() && claude_token(kc, "refreshToken").is_none()
+}
+
+fn claude_signed_out_card(mut u: ProviderUsage) -> ProviderUsage {
+    u.auth_state = "no_credentials".into();
+    u.auth_error = Some("Claude Code is signed out. Run `claude auth login` in Terminal.".into());
+    signed_out("claude", u)
+}
+
+/// The keychain item, read again after a refresh when its token has expired, so
+/// a sign out while the refresh ran shows in what the caller gets.
+fn current_claude_item(mut read: impl FnMut() -> Option<Value>, refresh: impl FnOnce()) -> Option<Value> {
+    let kc = read()?;
+    let expires_ms = kc["claudeAiOauth"]["expiresAt"].as_i64().unwrap_or(i64::MAX);
+    if claude_signed_out(&kc) || expires_ms / 1000 >= Local::now().timestamp() + 60 { return Some(kc); }
+    refresh();
+    read()
+}
+
 fn fetch_claude() -> ProviderUsage {
     if let Some(c) = cached("claude") { return c; }
 
@@ -296,17 +337,8 @@ fn fetch_claude() -> ProviderUsage {
         ..Default::default()
     };
 
-    let Some(mut kc) = claude_keychain() else { return degrade("claude", u, ERROR_BACKOFF_SECS); };
-    if claude_token(&kc, "accessToken").is_none() && claude_token(&kc, "refreshToken").is_none() {
-        u.auth_error = Some("Claude Code is signed out. Run `claude auth login` in Terminal.".into());
-        return degrade("claude", u, ERROR_BACKOFF_SECS);
-    }
-    let expires_ms = kc["claudeAiOauth"]["expiresAt"].as_i64().unwrap_or(i64::MAX);
-    if expires_ms / 1000 < Local::now().timestamp() + 60 {
-        refresh_claude_token();
-        let Some(fresh) = claude_keychain() else { return degrade("claude", u, ERROR_BACKOFF_SECS); };
-        kc = fresh;
-    }
+    let Some(kc) = current_claude_item(claude_keychain, refresh_claude_token) else { return degrade("claude", u, ERROR_BACKOFF_SECS); };
+    if claude_signed_out(&kc) { return claude_signed_out_card(u); }
     let token = match claude_token(&kc, "accessToken") {
         Some(t) => t.to_string(),
         None => { u.auth_state = "auth_failed".into(); u.auth_error = Some("no access token".into()); return degrade("claude", u, ERROR_BACKOFF_SECS); }
@@ -326,6 +358,7 @@ fn fetch_claude() -> ProviderUsage {
         },
         Err(ureq::Error::Status(401, _)) => {
             refresh_claude_token();
+            if claude_keychain().is_some_and(|kc| claude_signed_out(&kc)) { return claude_signed_out_card(u); }
             u.auth_state = "auth_failed".into();
             u.auth_error = Some("Token rejected. Refreshed it via the Claude CLI, retrying shortly.".into());
             return degrade("claude", u, ERROR_BACKOFF_SECS);
@@ -866,24 +899,87 @@ mod tests {
         }
     }
 
-    #[test]
-    fn signed_out_claude_item_has_no_token() {
-        let out = serde_json::json!({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}});
-        assert_eq!(claude_token(&out, "accessToken"), None);
-        assert_eq!(claude_token(&out, "refreshToken"), None);
+    /// Held by every test that uses the real "claude" cache entry, tests run in parallel.
+    static CLAUDE_CACHE: Mutex<()> = Mutex::new(());
 
-        let signed_in = serde_json::json!({"claudeAiOauth": {"accessToken": "canary"}});
-        assert_eq!(claude_token(&signed_in, "accessToken"), Some("canary"));
+    #[test]
+    fn claude_is_signed_out_only_when_both_tokens_are_empty() {
+        let item = |access: &str, refresh: &str| serde_json::json!({"claudeAiOauth": {"accessToken": access, "refreshToken": refresh}});
+        assert!(claude_signed_out(&item("", "")));
+        assert!(claude_signed_out(&serde_json::json!({})));
+        assert!(!claude_signed_out(&item("canary", "")));
+        assert!(!claude_signed_out(&item("", "canary")), "a refresh can still recover this one");
+    }
+
+    #[test]
+    fn a_sign_out_during_the_refresh_is_seen() {
+        let item = |access: &str, expires: i64| serde_json::json!({"claudeAiOauth": {"accessToken": access, "refreshToken": access, "expiresAt": expires}});
+        let run = |mut reads: Vec<Value>| {
+            let mut refreshed = false;
+            let kc = current_claude_item(|| Some(reads.remove(0)), || refreshed = true).unwrap();
+            (claude_signed_out(&kc), refreshed)
+        };
+        assert_eq!(run(vec![item("canary", 0), item("", 0)]), (true, true), "signed out while the refresh ran");
+        assert_eq!(run(vec![item("canary", 0), item("fresh", i64::MAX)]), (false, true));
+        assert_eq!(run(vec![item("", 0)]), (true, false), "nothing to refresh");
+        assert_eq!(run(vec![item("canary", i64::MAX)]), (false, false));
+    }
+
+    #[test]
+    fn a_sign_out_replaces_a_reading_still_waiting_on_slower_providers() {
+        let id = "test-waiting";
+        invalidate(id);
+        let waiting = (publish_quota(id, usage(id, "ok", 42.0)), gen_of(id));
+        begin(id); // as fetch_one does
+        signed_out(id, usage(id, "no_credentials", 0.0));
+        assert_ne!(gen_of(id), waiting.1, "the reading it holds is retired");
+        assert!(!stale(id), "the sign out itself still counts");
+
+        let shown = newest(vec![(id, Some(waiting.clone()))]);
+        assert_eq!(shown[0].auth_state, "no_credentials");
+        assert_eq!(newest(vec![(id, None)])[0].auth_state, "no_credentials", "also when its own fetch was dropped");
+
+        invalidate(id);
+        assert!(newest(vec![(id, Some(waiting))]).is_empty(), "a removed key still drops the row");
+    }
+
+    #[test]
+    fn a_sign_out_never_leaves_a_waiting_request_without_a_row() {
+        let id = "test-one-step";
+        for _ in 0..500 {
+            let waiting = (publish_quota(id, usage(id, "ok", 42.0)), gen_of(id));
+            std::thread::scope(|s| {
+                s.spawn(|| signed_out(id, usage(id, "no_credentials", 0.0)));
+                for _ in 0..50 { assert_eq!(newest(vec![(id, Some(waiting.clone()))]).len(), 1); }
+            });
+            assert_eq!(newest(vec![(id, Some(waiting))])[0].auth_state, "no_credentials");
+        }
+        invalidate(id);
+    }
+
+    #[test]
+    fn a_sign_out_drops_the_old_numbers_at_once() {
+        let id = "test-signed-out";
+        put_good(id, usage(id, "ok", 42.0));
+
+        assert_eq!(signed_out(id, usage(id, "no_credentials", 0.0)).auth_state, "no_credentials");
+        let later = degrade(id, usage(id, "network_error", 0.0), 60);
+        assert_eq!(later.auth_state, "network_error", "a later failure must not bring the old numbers back");
+        invalidate(id);
     }
 
     /// Reads the real keychain. Run it while `claude auth status` says signed out.
     #[test]
     #[ignore = "requires a signed-out Claude CLI"]
     fn claude_signed_out_live() {
+        let _cache = CLAUDE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         invalidate("claude");
+        put_good("claude", usage("claude", "ok", 42.0));
         let shown = fetch_claude();
+        invalidate("claude");
         assert_eq!(shown.auth_state, "no_credentials");
-        println!("{:?}", shown.auth_error);
+        // A missing keychain item is also no_credentials, only the message tells them apart.
+        assert!(shown.auth_error.is_some_and(|e| e.contains("claude auth login")));
     }
 
     #[test]
@@ -902,6 +998,7 @@ mod tests {
     fn cached_read_falls_back_to_last_good_and_skips_the_unknown() {
         // Uses the real provider ids because get_cached_providers only looks at
         // those three. Cleaned up at the end so the other tests are unaffected.
+        let _cache = CLAUDE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         invalidate("claude");
         invalidate("codex");
         put_good("claude", usage("claude", "ok", 42.0));
@@ -1277,18 +1374,20 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
     let done: Vec<(&str, Option<(ProviderUsage, u64)>)> = handles.into_iter()
         .filter_map(|(id, h)| h.join().ok().map(|r| (id, r)))
         .collect();
-    // A timeout placeholder gives way to anything newer in the cache. That read
-    // comes before the generation check, so a key removed after it still fails the check.
-    let providers: Vec<ProviderUsage> = done.into_iter()
-        .filter_map(|(id, r)| r.map(|(u, g)| {
-            let u = if u.auth_state == "network_error" { latest(id).unwrap_or(u) } else { u };
-            (id, u, g)
-        }))
-        .filter(|(id, _, g)| gen_of(id) == *g)
-        .map(|(_, u, _)| u)
-        .collect();
+    ProvidersResponse::from_readings(newest(done))
+}
 
-    ProvidersResponse::from_readings(providers)
+/// The cache holds the newest result, so it wins: while slower providers ran,
+/// another fetch may have seen a sign out. `invalidate` empties it, so a result
+/// it does not hold counts only if nothing was invalidated since. Both reads
+/// happen under the `gens` lock, so no change can land between them.
+fn newest(done: Vec<(&str, Option<(ProviderUsage, u64)>)>) -> Vec<ProviderUsage> {
+    done.into_iter()
+        .filter_map(|(id, r)| {
+            let gens = gens().lock().ok()?;
+            latest(id).or_else(|| r.filter(|(_, g)| *g == gens.get(id).copied().unwrap_or(0)).map(|(u, _)| u))
+        })
+        .collect()
 }
 
 /// Whatever is already known for these providers, with no network access.
