@@ -112,7 +112,7 @@ export interface ProviderSetup {
 export const PROVIDER_SETUP: Record<string, ProviderSetup> = {
   claude: {
     how: 'Reads the credential Claude Code stores in your keychain when you sign in.',
-    command: 'claude',
+    command: 'claude auth login',
     links: [{ label: 'Install Claude Code', url: 'https://docs.claude.com/en/docs/claude-code/overview' }],
   },
   codex: {
