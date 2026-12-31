@@ -912,6 +912,20 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_out_replaces_a_reading_still_waiting_on_slower_providers() {
+        let id = "test-waiting";
+        invalidate(id);
+        let waiting = (publish_quota(id, usage(id, "ok", 42.0)), gen_of(id));
+        signed_out(id, usage(id, "no_credentials", 0.0));
+
+        let shown = newest(vec![(id, Some(waiting.clone()))]);
+        assert_eq!(shown[0].auth_state, "no_credentials");
+
+        invalidate(id);
+        assert!(newest(vec![(id, Some(waiting))]).is_empty(), "a removed key still drops the row");
+    }
+
+    #[test]
     fn a_sign_out_drops_the_old_numbers_at_once() {
         let id = "test-signed-out";
         put_good(id, usage(id, "ok", 42.0));
@@ -1328,18 +1342,18 @@ fn fetch_providers(enabled: Vec<String>, force: bool) -> ProvidersResponse {
     let done: Vec<(&str, Option<(ProviderUsage, u64)>)> = handles.into_iter()
         .filter_map(|(id, h)| h.join().ok().map(|r| (id, r)))
         .collect();
-    // A timeout placeholder gives way to anything newer in the cache. That read
-    // comes before the generation check, so a key removed after it still fails the check.
-    let providers: Vec<ProviderUsage> = done.into_iter()
-        .filter_map(|(id, r)| r.map(|(u, g)| {
-            let u = if u.auth_state == "network_error" { latest(id).unwrap_or(u) } else { u };
-            (id, u, g)
-        }))
+    ProvidersResponse::from_readings(newest(done))
+}
+
+/// Every result gives way to anything newer in the cache: while slower providers
+/// ran, another fetch may have seen a sign out. That read comes before the
+/// generation check, so a key removed after it still fails the check.
+fn newest(done: Vec<(&str, Option<(ProviderUsage, u64)>)>) -> Vec<ProviderUsage> {
+    done.into_iter()
+        .filter_map(|(id, r)| r.map(|(u, g)| (id, latest(id).unwrap_or(u), g)))
         .filter(|(id, _, g)| gen_of(id) == *g)
         .map(|(_, u, _)| u)
-        .collect();
-
-    ProvidersResponse::from_readings(providers)
+        .collect()
 }
 
 /// Whatever is already known for these providers, with no network access.
